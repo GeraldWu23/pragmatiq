@@ -6,6 +6,13 @@ key–value events into embeddings for probes, LoRA fine-tuning, AML graph work,
 explainability, and serving. It is built to run on CPU first; CUDA and flash-attn
 are accelerations, not requirements.
 
+## Project memory / plan (read first)
+
+Before changing code or launching training for the local PRAGMA learning track,
+read [`docs/plan-pragma.md`](docs/plan-pragma.md): paper section map, repo map,
+current pretrain scale, downstream plan, and own-data replacement notes. Update
+that file when run status or experiment protocol changes.
+
 ## Commands
 
 ```bash
