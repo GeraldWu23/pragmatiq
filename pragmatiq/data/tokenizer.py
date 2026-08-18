@@ -28,6 +28,8 @@ import dataclasses
 import hashlib
 import json
 import logging
+import pickle
+import struct
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -926,22 +928,220 @@ def _train_bpe(corpus: list[str], vocab_size: int, min_frequency: int) -> Any:
     return tok
 
 
-def _load_profiles(data_dir: Path) -> dict[str, tuple[dict[str, str], list[tuple[str, int]], int]]:
+ProfileEntry = tuple[dict[str, str], list[tuple[str, int]], int]
+
+# GUESS: above this many profile rows the encode path swaps the in-memory dict
+# for the on-disk store (see :func:`open_profiles`). A dict entry measured ~6 KB
+# per user on real profiles (39.3M users => 222 GiB in one process, and the
+# parallel encode holds one copy per worker plus the parent), so the threshold is
+# set where a single copy is still a few GB.
+PROFILE_STORE_MIN_ROWS = 500_000
+_PROFILE_COMMIT_ROWS = 200_000
+
+
+def _load_profiles(data_dir: Path) -> dict[str, ProfileEntry]:
     """Materialize profiles.parquet as ``{user_id: (attributes, lifelong, as_of_us)}``; last duplicate wins."""
-    profiles: dict[str, tuple[dict[str, str], list[tuple[str, int]], int]] = {}
+    profiles: dict[str, ProfileEntry] = {}
     pfp = pq.ParquetFile(data_dir / "profiles.parquet")
     for batch in pfp.iter_batches(batch_size=16_384):
-        d = batch.to_pylist()
-        for row in d:
-            attrs = dict(row["attributes"])
-            ll = [(e["key"], _ts_to_us(e["ts"])) for e in row["lifelong"]]
-            profiles[row["user_id"]] = (attrs, ll, _ts_to_us(row["as_of"]))
+        for row in batch.to_pylist():
+            profiles[row["user_id"]] = _profile_entry(row)
     return profiles
+
+
+def _profile_entry(row: dict[str, Any]) -> ProfileEntry:
+    """One ``profiles.parquet`` row as the ``(attributes, lifelong, as_of)`` triple."""
+    return (
+        dict(row["attributes"]),
+        [(e["key"], _ts_to_us(e["ts"])) for e in row["lifelong"]],
+        _ts_to_us(row["as_of"]),
+    )
+
+
+class LmdbProfiles:
+    """Read-only ``user_id -> ProfileEntry`` view over an LMDB profile store.
+
+    The encode path needs random access to every user's profile, but a Python
+    dict of one entry per user costs a few KB each — at tens of millions of users
+    that is ~100 GB *per process*, and the parallel encode builds one in the
+    parent plus one in every worker. This store moves those bytes into a memory-
+    mapped B-tree instead: private RSS per process stays at the read cursor, and
+    the pages the workers touch are shared by the OS page cache.
+
+    Entries are pickled ``(attributes, lifelong, as_of)`` triples, so a lookup
+    returns exactly what :func:`_load_profiles` would have — the encode is
+    byte-identical either way (global rule 2).
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        import lmdb
+
+        self.path = Path(path)
+        # A long-lived read txn pins one snapshot: nothing writes this store once
+        # built, and it saves a txn per lookup across tens of millions of gets.
+        self._env = lmdb.open(str(self.path), readonly=True, subdir=True, lock=False,
+                              max_readers=2048, readahead=False)
+        self._txn = self._env.begin(buffers=True)
+
+    def get(self, uid: str, default: ProfileEntry | None = None) -> ProfileEntry | None:
+        """This user's profile triple, or ``default`` when absent."""
+        blob = self._txn.get(uid.encode())
+        return default if blob is None else pickle.loads(blob)  # type: ignore[arg-type]
+
+    def __len__(self) -> int:
+        blob = self._txn.get(b"__rows__")
+        return 0 if blob is None else int(struct.unpack("<q", bytes(blob))[0])
+
+    def close(self) -> None:
+        """Drop the read txn + env (safe to call twice)."""
+        if getattr(self, "_txn", None) is not None:
+            self._txn.abort()
+            self._txn = None  # type: ignore[assignment]
+        if getattr(self, "_env", None) is not None:
+            self._env.close()
+            self._env = None  # type: ignore[assignment]
+
+
+def build_profile_store(data_dir: str | Path, path: str | Path) -> Path:
+    """Write ``profiles.parquet`` to an LMDB store at ``path``; reuse if current.
+
+    The store is keyed by ``user_id`` (last duplicate wins, as in
+    :func:`_load_profiles`) and stamped with the source file's size + mtime +
+    row count, so a rerun over unchanged data skips the rebuild. Must be called
+    in the parent *before* any worker opens the store (workers open read-only).
+    """
+    import lmdb
+
+    data_dir, path = Path(data_dir), Path(path)
+    src = data_dir / "profiles.parquet"
+    st = src.stat()
+    pfp = pq.ParquetFile(src)
+    n_rows = pfp.metadata.num_rows
+    stamp = json.dumps(
+        {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "rows": n_rows}, sort_keys=True
+    ).encode()
+
+    if path.exists():
+        try:
+            env = lmdb.open(str(path), readonly=True, subdir=True, lock=False)
+            with env.begin() as txn:
+                current = bytes(txn.get(b"__source__") or b"") == stamp
+            env.close()
+            if current:
+                log.info("reusing profile store %s (%d rows)", path, n_rows)
+                return path
+        except lmdb.Error:  # unreadable / half-written => rebuild below
+            pass
+        import shutil
+
+        shutil.rmtree(path, ignore_errors=True)
+
+    # Blobs are ~1-4 KB/user; reserve from the parquet size (compressed, so a
+    # generous multiple) and grow on demand rather than guessing exactly.
+    gib = 1 << 30
+    map_size = max(4 * gib, int(st.st_size * 6) + gib)
+    # No writemap: the dataset may live on a shared mount, where a write-mapped
+    # env turns a full filesystem into SIGBUS. Durability is deferred instead
+    # (one sync at the end) — the store is a rebuildable cache.
+    env = lmdb.open(str(path), map_size=map_size, subdir=True, sync=False, metasync=False)
+    written = 0
+    pending: list[tuple[bytes, bytes]] = []
+
+    def flush() -> None:
+        nonlocal map_size
+        # Sorting by key keeps the B-tree inserts local, which is most of the win
+        # on an unsorted export. The sort is stable and `pending` is in file
+        # order, so a repeated user_id still resolves last-wins as the dict does.
+        pending.sort(key=lambda kv: kv[0])
+        while True:
+            try:
+                with env.begin(write=True) as txn:
+                    for k, v in pending:
+                        txn.put(k, v)
+                pending.clear()
+                return
+            except lmdb.MapFullError:
+                map_size *= 2
+                env.set_mapsize(map_size)
+
+    try:
+        n_batches = -(-n_rows // 16_384)
+        batches = progress(pfp.iter_batches(batch_size=16_384), total=n_batches,
+                           desc="profile store", unit="batch")
+        for batch in batches:
+            for row in batch.to_pylist():
+                pending.append(
+                    (row["user_id"].encode(), pickle.dumps(_profile_entry(row), protocol=5))
+                )
+            written += batch.num_rows
+            if len(pending) >= _PROFILE_COMMIT_ROWS:
+                flush()
+        flush()
+        with env.begin(write=True) as txn:
+            txn.put(b"__source__", stamp)
+            txn.put(b"__rows__", struct.pack("<q", written))
+        env.sync(True)
+    finally:
+        env.close()
+    log.info("built profile store %s (%d rows, map_size=%.1f GiB)", path, written,
+             map_size / gib)
+    return path
+
+
+def profile_store_path(data_dir: str | Path, cache_dir: str | Path | None) -> Path | None:
+    """Where this dataset's profile store belongs, or ``None`` to use a dict.
+
+    Small datasets keep the in-memory dict (fastest, no extra artifact); past
+    :data:`PROFILE_STORE_MIN_ROWS` rows one copy costs tens of GB and the
+    parallel encode would hold one per worker, so the lookup moves on disk.
+    """
+    if cache_dir is None:
+        return None
+    n_rows = pq.ParquetFile(Path(data_dir) / "profiles.parquet").metadata.num_rows
+    if n_rows < PROFILE_STORE_MIN_ROWS:
+        return None
+    return Path(cache_dir) / "profile_store.lmdb"
+
+
+def open_profiles(
+    data_dir: str | Path, cache_dir: str | Path | None = None
+) -> dict[str, ProfileEntry] | LmdbProfiles:
+    """Profile lookup for the encode path, building the store when one is due.
+
+    Call this in the process that owns the dataset (the parent); workers attach
+    with :func:`attach_profiles` instead, so they can never rebuild the store out
+    from under each other. Both routes return identical entries, so the encode is
+    byte-identical either way (global rule 2).
+    """
+    data_dir = Path(data_dir)
+    path = profile_store_path(data_dir, cache_dir)
+    if path is None:
+        return _load_profiles(data_dir)
+    return LmdbProfiles(build_profile_store(data_dir, path))
+
+
+def attach_profiles(
+    data_dir: str | Path, store_path: str | Path | None
+) -> dict[str, ProfileEntry] | LmdbProfiles:
+    """Worker-side lookup: attach to the parent's store, or build a local dict.
+
+    The route is decided once, by the parent, and passed in — recomputing it here
+    would risk parent and workers disagreeing (a ``spawn`` worker re-imports this
+    module and would not see, say, a patched threshold).
+    """
+    if store_path is None:
+        return _load_profiles(Path(data_dir))
+    if not Path(store_path).exists():
+        raise RuntimeError(
+            f"profile store {store_path} is missing; the parent process must build it "
+            "before workers attach"
+        )
+    return LmdbProfiles(store_path)
 
 
 def _iter_records_from_batches(
     batches: Iterator[pa.RecordBatch],
-    profiles: dict[str, tuple[dict[str, str], list[tuple[str, int]], int]],
+    profiles: dict[str, ProfileEntry] | LmdbProfiles,
     max_users: int | None,
 ) -> Iterator[UserRecord]:
     """Group adjacent equal-uid rows into UserRecords.
@@ -979,19 +1179,24 @@ def _iter_records_from_batches(
         yield _mk_record(cur_uid, cur_events, profiles)
 
 
-def iter_user_records(data_dir: str | Path, max_users: int | None = None) -> Iterator[UserRecord]:
+def iter_user_records(
+    data_dir: str | Path, max_users: int | None = None, cache_dir: str | Path | None = None
+) -> Iterator[UserRecord]:
     """Stream :class:`UserRecord` objects from a generated dataset directory.
 
     Events are user-major on disk, so this is a sequential merge of
-    ``events.parquet`` row groups with ``profiles.parquet``.
+    ``events.parquet`` row groups with ``profiles.parquet``. ``cache_dir`` enables
+    the on-disk profile store for large datasets (see :func:`open_profiles`).
     """
     data_dir = Path(data_dir)
-    profiles = _load_profiles(data_dir)
+    profiles = open_profiles(data_dir, cache_dir)
     pf = pq.ParquetFile(data_dir / "events.parquet")
     yield from _iter_records_from_batches(pf.iter_batches(batch_size=65_536), profiles, max_users)
 
 
-def _mk_record(uid: str, events: list, profiles: dict) -> UserRecord:
+def _mk_record(
+    uid: str, events: list, profiles: dict[str, ProfileEntry] | LmdbProfiles
+) -> UserRecord:
     attrs, ll, as_of = profiles.get(uid, ({}, [], 0))
     return UserRecord(user_id=uid, events=events, attributes=attrs, lifelong=ll, as_of=as_of)
 

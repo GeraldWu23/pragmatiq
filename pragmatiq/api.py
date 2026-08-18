@@ -207,9 +207,10 @@ def tokenize(
     if n_workers and n_workers > 1:
         from pragmatiq.data.parallel_tokenize import parallel_tokenize
 
-        encoded = parallel_tokenize(data_dir, tok, tok_src, n_workers, max_users=max_users)
+        encoded = parallel_tokenize(data_dir, tok, tok_src, n_workers, max_users=max_users,
+                                    cache_dir=out)
     else:
-        records = iter_user_records(data_dir, max_users=max_users)
+        records = iter_user_records(data_dir, max_users=max_users, cache_dir=out)
         encoded = (
             (tok.encode(rec),
              {"attributes": rec.attributes, "lifelong": rec.lifelong, "as_of": rec.as_of})

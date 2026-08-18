@@ -173,21 +173,26 @@ def _inline_fit(data_dir: Path, tok: PragmaTokenizer) -> PragmaTokenizer:
 
 
 # ----------------------------------------------------------------- encode
-# Worker-process state: (tokenizer, events ParquetFile, profiles dict).
-_W: tuple[Any, pq.ParquetFile, dict[str, Any]] | None = None
+# Worker-process state: (tokenizer, events ParquetFile, profile lookup).
+_W: tuple[Any, pq.ParquetFile, Any] | None = None
 
 
-def _init_worker(tok_dir: str, data_dir: str) -> None:
-    """Worker initializer: load the tokenizer + profiles, open events.parquet."""
+def _init_worker(tok_dir: str, data_dir: str, store_path: str | None) -> None:
+    """Worker initializer: open the profile lookup + events.parquet, load the tokenizer.
+
+    ``store_path`` (decided and built by the parent) attaches this worker to the
+    shared on-disk profile store; ``None`` means the dataset is small enough for
+    a per-worker dict.
+    """
     _cap_arrow_threads()
-    from pragmatiq.data.tokenizer import PragmaTokenizer, _load_profiles
+    from pragmatiq.data.tokenizer import PragmaTokenizer, attach_profiles
 
     global _W
     d = Path(data_dir)
     _W = (
         PragmaTokenizer.load(tok_dir),  # content-hash verified => identical encodes
         pq.ParquetFile(d / "events.parquet"),  # opened in the child, never pickled
-        _load_profiles(d),
+        attach_profiles(d, store_path),
     )
 
 
@@ -257,12 +262,15 @@ def _ordered_bounded(
 
 
 def _inline_encoded(
-    data_dir: Path, tok: PragmaTokenizer, max_users: int | None
+    data_dir: Path,
+    tok: PragmaTokenizer,
+    max_users: int | None,
+    cache_dir: str | Path | None = None,
 ) -> Iterator[tuple[Any, dict[str, Any]]]:
     """Single-process (encoded, profile_payload) stream — the fallback path."""
     from pragmatiq.data.tokenizer import iter_user_records
 
-    for rec in iter_user_records(data_dir, max_users=max_users):
+    for rec in iter_user_records(data_dir, max_users=max_users, cache_dir=cache_dir):
         yield (
             tok.encode(rec),
             {"attributes": rec.attributes, "lifelong": rec.lifelong, "as_of": rec.as_of},
@@ -312,6 +320,7 @@ def parallel_tokenize(
     tok_dir: str | Path,
     n_workers: int,
     max_users: int | None = None,
+    cache_dir: str | Path | None = None,
 ) -> Iterator[tuple[Any, dict[str, Any]]]:
     """(encoded, profile_payload) pairs in exactly ``iter_user_records`` order, for any file."""
     data_dir = Path(data_dir)
@@ -327,7 +336,7 @@ def parallel_tokenize(
             "(a script, `python -m`, or the pragmatiq CLI). This process has neither "
             "(e.g. a multi-threaded notebook), so tokenizing in a single process."
         )
-        yield from _inline_encoded(data_dir, tok, max_users)
+        yield from _inline_encoded(data_dir, tok, max_users, cache_dir)
         return
     try:
         tasks = _plan_tasks(data_dir / "events.parquet", n_workers)
@@ -340,12 +349,15 @@ def parallel_tokenize(
             _MAX_SINGLE_RG_ROWS,
         )
     if not tasks or len(tasks) < 2:
-        yield from _inline_encoded(data_dir, tok, max_users)
+        yield from _inline_encoded(data_dir, tok, max_users, cache_dir)
         return
 
-    from pragmatiq.data.tokenizer import _load_profiles, _mk_record
+    from pragmatiq.data.tokenizer import _mk_record, open_profiles, profile_store_path
 
-    profiles = _load_profiles(data_dir)  # for boundary-run encodes
+    # Decided and built here, in the parent, before the pool exists; the workers
+    # are handed the resulting path and only ever open it read-only.
+    store = profile_store_path(data_dir, cache_dir)
+    profiles = open_profiles(data_dir, cache_dir)  # also for boundary-run encodes
     n_workers = min(n_workers, len(tasks))
 
     def emit(uid: str, events: list) -> tuple[Any, dict[str, Any]]:
@@ -359,7 +371,7 @@ def parallel_tokenize(
         n_workers,
         mp_context=mp.get_context(method),
         initializer=_init_worker,
-        initargs=(str(tok_dir), str(data_dir)),
+        initargs=(str(tok_dir), str(data_dir), None if store is None else str(store)),
     )
     yielded = 0
     carry_uid: str | None = None
@@ -414,3 +426,5 @@ def parallel_tokenize(
             yield emit(carry_uid, carry)
     finally:
         ex.shutdown(wait=False, cancel_futures=True)  # Ctrl-C / max_users / GeneratorExit safe
+        if hasattr(profiles, "close"):
+            profiles.close()

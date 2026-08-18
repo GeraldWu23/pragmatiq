@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import json
 import struct
+from array import array
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -131,7 +133,14 @@ def band_of(n_events: int, bands: tuple[int, ...] = DEFAULT_BANDS) -> int:
 
 
 class ShardWriter:
-    """Writes tokenized records to per-band parquet shards + an LMDB user index."""
+    """Writes tokenized records to per-band parquet shards + an LMDB user index.
+
+    Index entries stream to LMDB in batches as records arrive rather than piling
+    up until :meth:`close`: the per-user metadata and the verbatim profile blob
+    (~4 KB each) would otherwise cost well over 100 GB of process memory at tens
+    of millions of users. Only the ordered user-id list and the sampler's
+    columnar stats stay resident, in compact arrays.
+    """
 
     def __init__(
         self,
@@ -140,7 +149,11 @@ class ShardWriter:
         bands: tuple[int, ...] = DEFAULT_BANDS,
         rows_per_shard: int = 4096,
         map_size: int = 1 << 34,
+        index_flush_rows: int = 100_000,
     ) -> None:
+        """``map_size`` is a floor for the LMDB reservation, doubled on demand as
+        entries land (see :meth:`_put_entries`). ``index_flush_rows`` is how many
+        index entries are buffered per write transaction."""
         self.out = Path(out_dir)
         (self.out / "shards").mkdir(parents=True, exist_ok=True)
         self.bands = bands
@@ -149,9 +162,21 @@ class ShardWriter:
         self._buffers: dict[int, list[dict[str, np.ndarray]]] = {b: [] for b in range(len(bands))}
         self._uids: dict[int, list[str]] = {b: [] for b in range(len(bands))}
         self._shard_counter: dict[int, int] = {b: 0 for b in range(len(bands))}
-        self._index: list[UserMeta] = []
-        self._profiles: dict[str, bytes] = {}
         self._map_size = map_size
+        self._index_flush_rows = index_flush_rows
+        # Resident index state: ids (for __order__) + the sampler's columnar
+        # stats. `array` keeps these at 8 B/user each instead of a Python int.
+        self._order: list[str] = []
+        self._tokens = array("q")
+        self._prof_tokens = array("q")
+        self._events = array("q")
+        self._bands = array("h")
+        self._pending: list[tuple[bytes, bytes, bytes | None]] = []
+        self._env: Any = None
+        self._cleared = False
+        self._n_users = 0
+        self._total_tokens = 0
+        self._total_events = 0
 
     def add(self, rec: TokenizedRecord, profile: dict[str, Any] | None = None) -> None:
         """Buffer one record into its event-count band, flushing full shards.
@@ -168,9 +193,18 @@ class ShardWriter:
             row=len(self._buffers[b]) - 1, n_events=rec.n_events, n_tokens=rec.n_tokens,
             n_prof_items=len(rec.prof_offsets) - 1, n_prof_tokens=int(rec.prof_key_ids.size),
         )
-        self._index.append(meta)
-        if profile is not None:
-            self._profiles[rec.user_id] = json.dumps(profile, separators=(",", ":")).encode()
+        self._order.append(rec.user_id)
+        self._tokens.append(rec.n_tokens)
+        self._prof_tokens.append(int(rec.prof_key_ids.size))
+        self._events.append(rec.n_events)
+        self._bands.append(b)
+        self._n_users += 1
+        self._total_tokens += rec.n_tokens
+        self._total_events += rec.n_events
+        blob = None if profile is None else json.dumps(profile, separators=(",", ":")).encode()
+        self._pending.append((rec.user_id.encode(), meta.pack(), blob))
+        if len(self._pending) >= self._index_flush_rows:
+            self._put_entries()
         if len(self._buffers[b]) >= self.rows_per_shard:
             self._flush_band(b)
 
@@ -203,51 +237,97 @@ class ShardWriter:
         manifest = {
             "tokenizer_hash": self.tokenizer_hash,
             "bands": list(self.bands),
-            "n_users": len(self._index),
+            "n_users": self._n_users,
             "n_shards": sum(self._shard_counter.values()),
-            "total_tokens": int(sum(m.n_tokens for m in self._index)),
-            "total_events": int(sum(m.n_events for m in self._index)),
+            "total_tokens": int(self._total_tokens),
+            "total_events": int(self._total_events),
         }
         (self.out / "shard_manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True))
         return manifest
 
-    def _write_index(self) -> None:
+    def _open_env(self) -> Any:
+        """Open the writable index env, invalidating any cached reader.
+
+        The first open also empties the database: entries now stream in as records
+        arrive, so a rerun into a directory left behind by an earlier (possibly
+        interrupted) run must not inherit its user keys.
+        """
         import lmdb
 
-        # Invalidate any cached read-only env at this path (shards rewritten).
-        key = str((self.out / "user_index.lmdb").resolve())
-        stale = _ENV_CACHE.pop(key, None)
-        if stale is not None:
-            stale.close()
-        env = lmdb.open(str(self.out / "user_index.lmdb"), map_size=self._map_size, subdir=True)
-        with env.begin(write=True) as txn:
-            order = []
-            seen_uids: set[str] = set()
-            for m in self._index:
-                if m.user_id in seen_uids:
-                    raise ValueError(
-                        f"duplicate user_id {m.user_id!r} in shard index — each user must map to "
-                        "exactly one record; sort events by (user_id, ts) before tokenizing"
-                    )
-                seen_uids.add(m.user_id)
-                txn.put(m.user_id.encode(), m.pack())
-                order.append(m.user_id)
-                blob = self._profiles.get(m.user_id)
-                if blob is not None:
-                    txn.put(b"prof:" + m.user_id.encode(), blob)
-            # ordered user-id list + fast columnar tables for the sampler
-            txn.put(b"__order__", json.dumps(order).encode())
-            tok = np.array([m.n_tokens for m in self._index], dtype=np.int64)
-            ptok = np.array([m.n_prof_tokens for m in self._index], dtype=np.int64)
-            evs = np.array([m.n_events for m in self._index], dtype=np.int64)
-            bnd = np.array([m.band for m in self._index], dtype=np.int16)
-            txn.put(b"__tokens__", tok.tobytes())
-            txn.put(b"__prof_tokens__", ptok.tobytes())
-            txn.put(b"__events__", evs.tobytes())
-            txn.put(b"__bands__", bnd.tobytes())
-            txn.put(b"__count__", struct.pack("<q", len(self._index)))
+        if self._env is None:
+            key = str((self.out / "user_index.lmdb").resolve())
+            stale = _ENV_CACHE.pop(key, None)  # shards are being rewritten
+            if stale is not None:
+                stale.close()
+            self._env = lmdb.open(str(self.out / "user_index.lmdb"), map_size=self._map_size,
+                                  subdir=True)
+            if not self._cleared:
+                # open_db() takes its own write txn, so the handle must be
+                # obtained before begin(write=True) — LMDB allows one writer.
+                db = self._env.open_db()
+                with self._env.begin(write=True) as txn:
+                    txn.drop(db, delete=False)
+                self._cleared = True
+        return self._env
+
+    def _txn_put(self, items: Iterable[tuple[bytes, bytes, bool]]) -> None:
+        """Write ``(key, value, unique)`` triples in one txn, growing the map as needed.
+
+        LMDB aborts the whole transaction with ``MapFullError`` once the data
+        passes ``map_size``, and the entries are dominated by the verbatim profile
+        blobs (~4 KB/user), so any fixed reservation overflows in the tens of
+        millions of users — after hours of tokenization. Doubling and retrying
+        costs nothing: the map is virtual address space and the file grows
+        sparsely. ``unique`` entries refuse an overwrite (duplicate user).
+        """
+        import lmdb
+
+        env = self._open_env()
+        items = list(items)
+        while True:
+            try:
+                with env.begin(write=True) as txn:
+                    for key, value, unique in items:
+                        if not txn.put(key, value, overwrite=not unique):
+                            raise ValueError(
+                                f"duplicate user_id {key.decode()!r} in shard index — each user "
+                                "must map to exactly one record; sort events by (user_id, ts) "
+                                "before tokenizing"
+                            )
+                return
+            except lmdb.MapFullError:
+                self._map_size *= 2
+                env.set_mapsize(self._map_size)
+
+    def _put_entries(self) -> None:
+        """Flush buffered per-user index entries (meta + profile blob) to LMDB."""
+        if not self._pending:
+            return
+        items: list[tuple[bytes, bytes, bool]] = []
+        for uid, meta, blob in self._pending:
+            items.append((uid, meta, True))
+            if blob is not None:
+                items.append((b"prof:" + uid, blob, False))
+        self._pending = []
+        self._txn_put(items)
+
+    def _write_index(self) -> None:
+        self._put_entries()
+        # ordered user-id list + fast columnar tables for the sampler. ``array``
+        # is already the native-endian layout ``np.frombuffer`` reads back, so
+        # tobytes() matches what the previous np.array(...).tobytes() wrote.
+        self._txn_put([
+            (b"__order__", json.dumps(self._order).encode(), False),
+            (b"__tokens__", self._tokens.tobytes(), False),
+            (b"__prof_tokens__", self._prof_tokens.tobytes(), False),
+            (b"__events__", self._events.tobytes(), False),
+            (b"__bands__", self._bands.tobytes(), False),
+            (b"__count__", struct.pack("<q", self._n_users), False),
+        ])
+        env = self._open_env()
         env.sync()
         env.close()
+        self._env = None
 
 
 # Process-level cache of read-only LMDB environments. LMDB forbids opening the

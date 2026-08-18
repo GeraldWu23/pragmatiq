@@ -314,6 +314,70 @@ class TestParallelTokenizeParity:
         assert _digests(tmp_path / "o0") == _digests(tmp_path / "o2")
 
 
+class TestProfileStore:
+    """Large datasets swap the per-process profile dict for one shared LMDB store.
+
+    A dict entry measures ~6 KB/user on real profiles, so the parent plus every
+    worker holding a copy is what made a 39M-user encode unrunnable. The store
+    must be a pure substitution: identical shards, index and manifest.
+    """
+
+    @pytest.fixture
+    def forced_store(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from pragmatiq.data import tokenizer as tk
+
+        monkeypatch.setattr(tk, "PROFILE_STORE_MIN_ROWS", 1)  # every fixture qualifies
+
+    def test_store_route_is_byte_identical(
+        self, byo_main, tokdir, tmp_path, small_tasks, monkeypatch
+    ) -> None:
+        dict_route = _tokenize(byo_main, tmp_path / "dict", tokdir, n_workers=3)
+        assert not (tmp_path / "dict" / "profile_store.lmdb").exists()
+        from pragmatiq.data import tokenizer as tk
+
+        monkeypatch.setattr(tk, "PROFILE_STORE_MIN_ROWS", 1)
+        store_route = _tokenize(byo_main, tmp_path / "store", tokdir, n_workers=3)
+        assert (tmp_path / "store" / "profile_store.lmdb").exists()
+        assert dict_route == store_route
+        assert _digests(tmp_path / "dict") == _digests(tmp_path / "store")
+
+    def test_inline_route_uses_store_too(
+        self, byo_main, tokdir, tmp_path, forced_store
+    ) -> None:
+        """n_workers=0 goes through iter_user_records, which must also stay identical."""
+        m0 = _tokenize(byo_main, tmp_path / "o0", tokdir, n_workers=0)
+        assert (tmp_path / "o0" / "profile_store.lmdb").exists()
+        assert m0["n_users"] == len(set(u for u, _ in _main_runs()))
+
+    def test_store_is_reused_when_source_unchanged(
+        self, byo_main, tokdir, tmp_path, forced_store
+    ) -> None:
+        from pragmatiq.data.tokenizer import build_profile_store
+
+        store = tmp_path / "s.lmdb"
+        build_profile_store(byo_main, store)
+        stamp = (store / "data.mdb").stat().st_mtime_ns
+        build_profile_store(byo_main, store)  # unchanged source => no rebuild
+        assert (store / "data.mdb").stat().st_mtime_ns == stamp
+
+    def test_entries_match_the_dict(self, byo_main, tmp_path, forced_store) -> None:
+        from pragmatiq.data.tokenizer import _load_profiles, attach_profiles, build_profile_store
+
+        store = attach_profiles(byo_main, build_profile_store(byo_main, tmp_path / "s.lmdb"))
+        expected = _load_profiles(byo_main)
+        assert len(store) == len(expected)
+        for uid, entry in expected.items():
+            assert store.get(uid) == entry
+        assert store.get("nobody") is None
+        store.close()
+
+    def test_worker_refuses_a_missing_store(self, byo_main, tmp_path) -> None:
+        from pragmatiq.data.tokenizer import attach_profiles
+
+        with pytest.raises(RuntimeError, match="must build it"):
+            attach_profiles(byo_main, tmp_path / "absent.lmdb")
+
+
 def _shard_hashes(d):
     import hashlib
 

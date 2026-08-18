@@ -13,7 +13,12 @@ from pragmatiq.data.collate import VarlenCollator, block_diag_mask, run_with_oom
 from pragmatiq.data.dataset import DynamicBatchSampler, ShardDataLoader, ShardDataset
 from pragmatiq.data.sharding import ShardWriter, UserIndex, band_of
 from pragmatiq.data.synthetic import WorldConfig, generate
-from pragmatiq.data.tokenizer import PragmaTokenizer, TokenizerConfig, iter_user_records
+from pragmatiq.data.tokenizer import (
+    PragmaTokenizer,
+    TokenizedRecord,
+    TokenizerConfig,
+    iter_user_records,
+)
 from pragmatiq.models.embeddings import TimeRoPE
 from pragmatiq.models.layers import varlen_self_attention
 
@@ -62,6 +67,72 @@ class TestShardRoundTrip:
         assert prof is not None
         assert "attributes" in prof and "lifelong" in prof
         assert prof["attributes"].get("country")  # raw profile recoverable from LMDB
+        idx.close()
+
+
+class TestLmdbMapSizing:
+    """The index reservation must grow with the data, not stay at the default."""
+
+    def _rec(self, uid: str) -> TokenizedRecord:
+        empty = np.zeros(0, dtype=np.int64)
+        return TokenizedRecord(
+            user_id=uid, key_ids=np.array([1], dtype=np.int64),
+            value_ids=np.array([1], dtype=np.int64), positions=np.array([0], dtype=np.int64),
+            event_offsets=np.array([0, 1], dtype=np.int64),
+            event_ts=np.array([0], dtype=np.int64), time_log=np.array([0.0], dtype=np.float32),
+            hour=np.array([0], dtype=np.int64), dow=np.array([0], dtype=np.int64),
+            dom=np.array([1], dtype=np.int64), source_ids=np.array([0], dtype=np.int64),
+            prof_key_ids=empty, prof_value_ids=empty, prof_positions=empty,
+            prof_offsets=np.array([0], dtype=np.int64), prof_time_log=np.zeros(0, np.float32),
+            prof_ts=empty,
+        )
+
+    def test_grows_past_default_for_large_profiles(self, tmp_path: Path) -> None:
+        floor = 1 << 20
+        writer = ShardWriter(tmp_path / "s", tokenizer_hash="x", map_size=floor,
+                             index_flush_rows=64)
+        blob = "x" * 4096  # profile blobs dominate the index in practice
+        for i in range(500):
+            writer.add(self._rec(f"u{i:06d}"), profile={"attributes": {"a": blob},
+                                                        "lifelong": [], "as_of": 0})
+        manifest = writer.close()  # entries exceed the floor => must have grown
+        assert writer._map_size > floor
+        assert writer._map_size > 500 * len(blob)
+        assert manifest["n_users"] == 500
+        idx = UserIndex(tmp_path / "s")
+        assert len(idx) == 500 and idx.order[-1] == "u000499"
+        idx.close()
+
+    def test_streams_entries_before_close(self, tmp_path: Path) -> None:
+        """Index entries must not pile up in memory until close()."""
+        writer = ShardWriter(tmp_path / "s", tokenizer_hash="x", index_flush_rows=10)
+        for i in range(25):
+            writer.add(self._rec(f"u{i:03d}"), profile={"attributes": {}, "lifelong": [],
+                                                        "as_of": 0})
+        assert len(writer._pending) == 5  # 20 of 25 already written to LMDB
+        writer.close()
+
+    def test_index_written_with_grown_map(self, tmp_path: Path) -> None:
+        from pragmatiq.data.tokenizer import TokenizedRecord
+
+        writer = ShardWriter(tmp_path / "s", tokenizer_hash="x", map_size=1 << 20)
+        empty = np.zeros(0, dtype=np.int64)
+        rec = TokenizedRecord(
+            user_id="u0", key_ids=np.array([1], dtype=np.int64),
+            value_ids=np.array([1], dtype=np.int64), positions=np.array([0], dtype=np.int64),
+            event_offsets=np.array([0, 1], dtype=np.int64),
+            event_ts=np.array([0], dtype=np.int64), time_log=np.array([0.0], dtype=np.float32),
+            hour=np.array([0], dtype=np.int64), dow=np.array([0], dtype=np.int64),
+            dom=np.array([1], dtype=np.int64), source_ids=np.array([0], dtype=np.int64),
+            prof_key_ids=empty, prof_value_ids=empty, prof_positions=empty,
+            prof_offsets=np.array([0], dtype=np.int64), prof_time_log=np.zeros(0, np.float32),
+            prof_ts=empty,
+        )
+        writer.add(rec, profile={"attributes": {"a": "b" * 5000}, "lifelong": [], "as_of": 0})
+        manifest = writer.close()  # would raise MapFullError if the floor were used
+        assert manifest["n_users"] == 1
+        idx = UserIndex(tmp_path / "s")
+        assert idx.order == ["u0"]
         idx.close()
 
 
