@@ -27,6 +27,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from ..data.collate import PackedBatch
 from ..data.dataset import ShardDataLoader
@@ -290,19 +291,26 @@ class PreTrainer:
     def _agree(self, flag: bool) -> bool:
         """True if *any* rank raised ``flag`` — skip decisions must be unanimous.
 
-        Whether to run ``fabric.backward`` decides whether this rank joins the
-        gradient all-reduce, so it cannot be taken rank-locally: one rank
-        returning early leaves the others blocked in NCCL until the watchdog
-        kills the job (byo_applied_large died three times at step 63_600 this way:
-        rank 6 OOM'd in the forward and restarted it, so it issued a buffer
-        broadcast while the other seven waited here). Every rank must reach this
-        call at the same point in the collective stream.
+        Whether to run ``self.model(...)`` / ``fabric.backward`` decides whether
+        this rank joins DDP's buffer broadcast and the gradient all-reduce, so
+        the vote cannot be rank-local. Do **not** implement this with
+        ``fabric.all_reduce(..., reduce_op="max")``: Fabric's DDP path runs
+        ``barrier`` then ``all_reduce`` (see ``_sync_ddp``), and the NCCL
+        barrier is itself an ``ALLREDUCE(numel=1)``. A rank that then enters
+        ``model()`` issues a buffer ``BROADCAST(66400)`` as its next op; a rank
+        that skipped issues another ``_agree`` barrier. Same sequence number,
+        two op types, 30-minute hang — the 2026-09-07 16:33 death at step
+        64_004 (rank 4 in ``_pre_forward`` broadcast, the rest in ``_agree``).
+
+        One GPU ``all_reduce(MAX)`` is the whole vote. No extra barrier.
         """
-        ws = int(getattr(self.fabric, "world_size", 1))
-        if ws == 1:
+        if not dist.is_available() or not dist.is_initialized() or dist.get_world_size() <= 1:
             return flag
-        t = torch.tensor([1.0 if flag else 0.0], device=self.fabric.device)
-        return float(self.fabric.all_reduce(t, reduce_op="max").item()) > 0.0
+        t = torch.zeros(1, device=self.fabric.device, dtype=torch.int64)
+        if flag:
+            t.fill_(1)
+        dist.all_reduce(t, op=dist.ReduceOp.MAX)
+        return bool(t.item())
 
     def _micro_backward(self, batch: PackedBatch, accum: int, agg: dict[str, Any]) -> bool | None:
         """One micro-batch: forward + scaled backward, folding metrics into ``agg``.
