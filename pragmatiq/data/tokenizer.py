@@ -97,6 +97,15 @@ class TokenizerConfig:
     max_event_tokens: int | None = 24
     max_profile_tokens: int | None = 200
     max_events_per_user: int | None = 6500
+    # Hard cap on a whole record: event + profile tokens + the [USR] slot, i.e.
+    # exactly the total DynamicBatchSampler budgets. ``max_events_per_user``
+    # bounds *events*, so it cannot bound tokens (a token-rich user still blows
+    # past any budget: 6500 events x max_event_tokens=24 is 156k tokens), which
+    # is how a single user came to form a 28_556-token batch and OOM a rank
+    # mid-pretrain. Set this to the training ``token_budget`` and no user can
+    # ever exceed a batch on their own. The oldest events are dropped first,
+    # preserving recency like ``max_events_per_user`` does. ``None`` disables.
+    max_tokens_per_user: int | None = None
     # PRAGMA+Nemotron variant. "bpe" (default) tokenises text field values with the
     # BPE sub-word vocab. "embed" emits one sentinel token per text field and carries
     # the raw string, which a frozen text encoder maps to a vector at model time
@@ -300,6 +309,16 @@ class PragmaTokenizer:
     """Fits and applies the key–value–time vocabulary (see module docstring)."""
 
     FORMAT_VERSION = 1
+
+    # Config fields added after FORMAT_VERSION 1 was frozen. A tokenizer saved
+    # before the field existed has no entry for it, so writing it into the state
+    # at its disabled value would move content_hash and make every pre-existing
+    # tokenizer fail load()'s integrity check with "files were modified" — the
+    # files are untouched, only the schema grew. Omitting a disabled knob is
+    # also the honest hash: at None it does not change a single emitted token.
+    # Once set, the field is in the state and does change the hash, which is
+    # what makes a capped re-tokenize a genuinely new dataset.
+    _OMIT_FROM_STATE_IF_NONE = ("max_tokens_per_user",)
 
     def __init__(self, config: TokenizerConfig | None = None) -> None:
         self.config = config or TokenizerConfig()
@@ -562,6 +581,31 @@ class PragmaTokenizer:
             ptime = ptime[:keep]
             pts = pts[:keep]
 
+        # Cap the whole record, dropping the oldest events until it fits. Unlike
+        # a time-based cut (truncate_record), a suffix leaves every time encoding
+        # valid as-is: time_log is measured from the most recent event and
+        # prof_time_log from as_of, and a suffix moves neither reference point.
+        cap_u = self.config.max_tokens_per_user
+        if cap_u is not None:
+            room = max(cap_u - len(pk_l) - 1, 0)  # -1 for the [USR] slot
+            if len(k_l) > room:
+                # offsets are cumulative, so the kept span is offsets[-1] -
+                # offsets[first]; find the earliest event whose suffix fits.
+                first = int(np.searchsorted(offsets, len(k_l) - room, side="left"))
+                cut = offsets[first]
+                if it_l is not None and tx_l is not None:
+                    # text_values holds only text tokens, in token order.
+                    n_drop = int(sum(it_l[:cut]))
+                    del it_l[:cut]
+                    del tx_l[:n_drop]
+                del k_l[:cut]
+                del v_l[:cut]
+                del p_l[:cut]
+                offsets = [o - cut for o in offsets[first:]]
+                ts_arr, tlog = ts_arr[first:], tlog[first:]
+                hour, dow, dom = hour[first:], dow[first:], dom[first:]
+                src_l = src_l[first:]
+
         return TokenizedRecord(
             user_id=record.user_id,
             key_ids=np.asarray(k_l, dtype=np.int32),
@@ -701,9 +745,14 @@ class PragmaTokenizer:
 
     # ------------------------------------------------------------------ save / load / hash
     def _state(self) -> dict[str, Any]:
+        cfg = {
+            k: v
+            for k, v in self.config.__dict__.items()
+            if not (k in self._OMIT_FROM_STATE_IF_NONE and v is None)
+        }
         return {
             "format_version": self.FORMAT_VERSION,
-            "config": self.config.__dict__,
+            "config": cfg,
             "key_vocab": self.key_vocab,
             "field_kind": self.field_kind,
             "cat_vocab": self.cat_vocab,
