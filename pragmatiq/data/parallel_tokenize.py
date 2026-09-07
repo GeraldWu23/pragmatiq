@@ -357,6 +357,21 @@ def parallel_tokenize(
     # Decided and built here, in the parent, before the pool exists; the workers
     # are handed the resulting path and only ever open it read-only.
     store = profile_store_path(data_dir, cache_dir)
+    # py-lmdb refuses to open one environment twice in a single process, and a forked
+    # child inherits both the parent's open handle and the registry that tracks it —
+    # so every worker's attach_profiles() dies with "already open in this process"
+    # and the pool breaks before the first task. The parent has to keep the store
+    # open for boundary-run encodes, so the workers get a fresh interpreter instead.
+    if store is not None and method == "fork":
+        if not _spawn_safe():
+            logger.warning(
+                "the profile store cannot be shared across a fork and this process cannot "
+                "spawn workers (no re-importable __main__); tokenizing in a single process. "
+                "Run via the pragmatiq CLI, a script file, or `python -m` to use workers."
+            )
+            yield from _inline_encoded(data_dir, tok, max_users, cache_dir)
+            return
+        method = "spawn"
     profiles = open_profiles(data_dir, cache_dir)  # also for boundary-run encodes
     n_workers = min(n_workers, len(tasks))
 

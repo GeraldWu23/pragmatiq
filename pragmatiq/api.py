@@ -75,6 +75,7 @@ _RESUME_OPERATIONAL_KEYS = {
     "max_steps",
     "log_every",
     "checkpoint_every_min",
+    "checkpoint_at_steps",
     "verbose",
     "wandb",
     "wandb_project",
@@ -153,7 +154,9 @@ def tokenize(
         out: output directory for ``shards/`` + ``user_index.lmdb`` + tokenizer.
         config: tokenizer YAML/dict (defaults if ``None``).
         tokenizer_dir: load an existing tokenizer instead of fitting a new one
-            (must match the data's keys; unseen → [UNK]).
+            (must match the data's keys; unseen → [UNK]). A copy is still
+            written to ``out/tokenizer`` so later ``probe`` / ``embed`` can
+            verify the shard/run hash without reaching back to the source.
         max_users: cap users (debug/quickstart).
         rows_per_shard: parquet rows per shard file.
         n_workers: parallel workers for both the tokenizer fit and the encode
@@ -176,7 +179,6 @@ def tokenize(
 
     if tokenizer_dir is not None:
         tok = PragmaTokenizer.load(tokenizer_dir)
-        tok_src = Path(tokenizer_dir)
     else:
         cfg_dict: dict[str, Any] = {}
         if isinstance(config, (str, Path)):
@@ -184,8 +186,11 @@ def tokenize(
         elif isinstance(config, dict):
             cfg_dict = dict(config)
         tok = PragmaTokenizer(TokenizerConfig.from_dict(cfg_dict)).fit(data_dir, n_workers=n_workers)
-        tok.save(out / "tokenizer")
-        tok_src = out / "tokenizer"
+    # Always stamp the live tokenizer into the shard dir. Reusing ``tokenizer_dir``
+    # used to skip this, so eval shards had no ``tokenizer/`` and probe refused
+    # them with "missing tokenizer/; run pragmatiq tokenize first".
+    tok.save(out / "tokenizer")
+    tok_src = out / "tokenizer"
 
     writer = ShardWriter(out, tokenizer_hash=tok.content_hash, rows_per_shard=rows_per_shard)
     # Progress total is best-effort: manifest.json may be absent or foreign
@@ -414,9 +419,10 @@ def probe(
     ``probe_model`` selects the head fit on the frozen embedding: ``gbdt`` (default,
     gradient boosting), ``logistic``, or ``lightgbm`` (the ``[gbdt]`` extra). The
     baseline uses the same classifier, so the gap reflects the representation. Both
-    ROC-AUC and PR-AUC are returned. Histories are truncated at each user's ``eval_ts``
+    ROC-AUC and PR-AUC are returned.     Histories are truncated at each user's ``eval_ts``
     (when present) before embedding, for both the probe and the baseline — task metrics
-    must never be computed on embeddings that contain the outcome window.
+    must never be computed on embeddings that contain the outcome window. Only users
+    present in the label table are forwarded; unlabeled shard rows are skipped.
     """
     from pragmatiq.data.dataset import ShardDataset
     from pragmatiq.models.pragmatiq import PragmaModel
@@ -434,7 +440,9 @@ def probe(
     ds = ShardDataset(shard_dir)
     uids, _, eval_us = _load_label_table(label_path)
     cutoffs = cutoffs_from_labels(uids, eval_us)
-    emb = embed_users(model, ds, token_budget=token_budget, device=device, cutoffs=cutoffs)
+    emb = embed_users(
+        model, ds, token_budget=token_budget, device=device, user_ids=uids, cutoffs=cutoffs,
+    )
     probe_res = EmbeddingProbe(model=probe_model, seed=seed).run(emb, label_path)
     out: dict[str, Any] = {"probe_model": probe_model,
                            "probe_auc": probe_res.auc, "probe_pr_auc": probe_res.pr_auc,

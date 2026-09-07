@@ -9,8 +9,23 @@ installed. Missing optional backends degrade to a no-op, never an error.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
+
+
+def _is_rank_zero() -> bool:
+    """False only in a spawned non-zero DDP worker.
+
+    Fabric's subprocess launcher re-executes the whole entry point once per
+    rank, so every rank reaches ``MetricLogger``. Only rank 0 ever calls
+    :meth:`log` (the trainer guards on ``is_global_zero``), so letting the other
+    ranks ``wandb.init`` just litters the project with empty runs — and with an
+    explicit ``WANDB_RUN_ID`` they would all claim the same id and can land in
+    the same offline directory. These vars are set in the children only.
+    """
+    return all(os.environ.get(v, "0") == "0"
+               for v in ("RANK", "LOCAL_RANK", "SLURM_PROCID"))
 
 
 class MetricLogger:
@@ -37,11 +52,13 @@ class MetricLogger:
                 self._tb = SummaryWriter(log_dir=str(self.dir / "tb"))
             except Exception:
                 self._tb = None
-        if wandb:
+        if wandb and _is_rank_zero():
             try:
                 import wandb as _wandb
 
                 self._wandb = _wandb
+                # No explicit id: wandb picks up WANDB_RUN_ID when set, so a
+                # resumed run can continue the same curve (resume="allow").
                 _wandb.init(project=wandb_project, name=run_name, config=config or {},
                             dir=str(self.dir), resume="allow")
             except Exception:

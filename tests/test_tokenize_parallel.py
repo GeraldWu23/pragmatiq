@@ -140,6 +140,16 @@ def _tokenize(ds: Path, out: Path, tokdir: Path, n_workers: int, **kw: Any) -> d
     return api.tokenize(ds, out, tokenizer_dir=tokdir, n_workers=n_workers, **kw)
 
 
+def test_reuse_stamps_tokenizer_into_out(byo_main: Path, tokdir: Path, tmp_path: Path) -> None:
+    """probe reads ``shard_dir/tokenizer``; reuse must copy it, not leave the dir empty."""
+    from pragmatiq.data.tokenizer import PragmaTokenizer
+
+    out = tmp_path / "out"
+    _tokenize(byo_main, out, tokdir, n_workers=0)
+    assert (out / "tokenizer").is_dir()
+    assert PragmaTokenizer.load(out / "tokenizer").content_hash == PragmaTokenizer.load(tokdir).content_hash
+
+
 # ---------------------------------------------------------------------------
 # the matrix
 
@@ -376,6 +386,45 @@ class TestProfileStore:
 
         with pytest.raises(RuntimeError, match="must build it"):
             attach_profiles(byo_main, tmp_path / "absent.lmdb")
+
+    def test_store_route_never_forks(
+        self, byo_main, tokdir, tmp_path, forced_store, small_tasks, monkeypatch
+    ) -> None:
+        """py-lmdb allows one open of an environment per process.
+
+        A forked worker inherits the parent's handle plus the registry tracking
+        it, so its attach_profiles() raised "already open in this process" and
+        broke the pool on the first task. The store route must pick spawn.
+        """
+        if "fork" not in pt.mp.get_all_start_methods():
+            pytest.skip("fork not available on this platform")
+        monkeypatch.setattr(pt, "_start_method", lambda: "fork")
+        methods: list[str] = []
+        real_get_context = pt.mp.get_context
+        monkeypatch.setattr(
+            pt.mp, "get_context", lambda m: (methods.append(m), real_get_context(m))[1]
+        )
+        parallel = _tokenize(byo_main, tmp_path / "par", tokdir, n_workers=3)
+        assert methods and "fork" not in methods
+        inline = _tokenize(byo_main, tmp_path / "inline", tokdir, n_workers=0)
+        assert parallel == inline
+        assert _digests(tmp_path / "par") == _digests(tmp_path / "inline")
+
+    def test_unspawnable_host_with_a_store_runs_inline(
+        self, byo_main, tokdir, tmp_path, forced_store, small_tasks, monkeypatch
+    ) -> None:
+        """Store + no way to spawn (stdin / `-c` / notebook) => inline, never a crash."""
+        monkeypatch.setattr(pt, "_start_method", lambda: "fork")
+        monkeypatch.setattr(pt, "_spawn_safe", lambda: False)
+
+        def _boom(*a: Any, **k: Any) -> None:
+            raise AssertionError("no pool may be built when the store cannot cross a fork")
+
+        monkeypatch.setattr(pt, "ProcessPoolExecutor", _boom)
+        parallel = _tokenize(byo_main, tmp_path / "par", tokdir, n_workers=3)
+        inline = _tokenize(byo_main, tmp_path / "inline", tokdir, n_workers=0)
+        assert parallel == inline
+        assert _digests(tmp_path / "par") == _digests(tmp_path / "inline")
 
 
 def _shard_hashes(d):

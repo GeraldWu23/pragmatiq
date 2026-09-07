@@ -5,7 +5,8 @@
 - bf16 mixed precision on GPU, fp32 on CPU (Fabric handles device/DDP);
 - Muon (2-D hidden weights) + AdamW (embeddings/norms/biases), grad clip 1.0,
   cosine schedule with warmup;
-- a checkpoint every ``checkpoint_every_min`` minutes capturing model, BOTH
+- a checkpoint every ``checkpoint_every_min`` minutes (plus any step named in
+  ``checkpoint_at_steps``) capturing model, BOTH
   optimizers, scheduler, sampler position, RNG states (torch/numpy/cuda + the
   masking generator), tokenizer hash and resolved config (global rule 3);
 - ``resume="auto"`` picks up ``checkpoints/last.pt`` and reproduces the exact
@@ -96,6 +97,7 @@ _CHECKPOINT_OPERATIONAL_KEYS = {
     "max_steps",
     "log_every",
     "checkpoint_every_min",
+    "checkpoint_at_steps",
     "verbose",
     "wandb",
     "wandb_project",
@@ -142,6 +144,11 @@ class TrainConfig:
     warmup_steps: int = 100  # GUESS
     grad_clip: float = 1.0
     checkpoint_every_min: float = 15.0
+    # Extra checkpoints at exact step numbers, on top of the wall-clock cadence.
+    # A time-based cadence cannot be aimed: to park a checkpoint just before a
+    # step known to be risky (so a crash there does not cost the whole interval
+    # again on the next resume) name the step here.
+    checkpoint_at_steps: tuple[int, ...] = ()
     log_every: int = 10
     seed: int = 0
     # Opt-in reproducible CUDA path (default OFF; CPU is already byte-exact from
@@ -267,6 +274,23 @@ class PreTrainer:
         self._epoch_produced = False
 
     # ------------------------------------------------------------------ step
+    def _agree(self, flag: bool) -> bool:
+        """True if *any* rank raised ``flag`` — skip decisions must be unanimous.
+
+        Whether to run ``fabric.backward`` decides whether this rank joins the
+        gradient all-reduce, so it cannot be taken rank-locally: one rank
+        returning early leaves the others blocked in NCCL until the watchdog
+        kills the job (byo_applied_large died three times at step 63_600 this way:
+        rank 6 OOM'd in the forward and restarted it, so it issued a buffer
+        broadcast while the other seven waited here). Every rank must reach this
+        call at the same point in the collective stream.
+        """
+        ws = int(getattr(self.fabric, "world_size", 1))
+        if ws == 1:
+            return flag
+        t = torch.tensor([1.0 if flag else 0.0], device=self.fabric.device)
+        return float(self.fabric.all_reduce(t, reduce_op="max").item()) > 0.0
+
     def _micro_backward(self, batch: PackedBatch, accum: int, agg: dict[str, Any]) -> bool | None:
         """One micro-batch: forward + scaled backward, folding metrics into ``agg``.
 
@@ -282,10 +306,29 @@ class PreTrainer:
         masked_batch = dataclasses.replace(
             batch, value_ids=masked.input_value_ids, feed_text=masked.feed_text
         )
-        out = self.model(masked_batch)
+        # An OOM here is rank-local, so recovering from it must not be: the offending
+        # rank would retry the forward (issuing another DDP buffer broadcast) while the
+        # others sit in the next all-reduce, the op types mismatch, and NCCL hangs until
+        # the watchdog kills the job 30 minutes later. Caught at the same point in the
+        # collective stream on every rank, it folds into the vote below instead.
+        local_oom = False
+        out = None
+        try:
+            out = self.model(masked_batch)
+        except torch.cuda.OutOfMemoryError:
+            local_oom = True
         sel = masked.selected_idx
         text_idx = masked.text_loss_idx
-        if sel.numel() == 0 and text_idx.numel() == 0:
+        # Unanimous: if any rank has nothing to learn from (or ran out of memory),
+        # every rank sits this micro-batch out, so no rank is left alone in the
+        # gradient all-reduce.
+        if self._agree(local_oom or (sel.numel() == 0 and text_idx.numel() == 0)):
+            if local_oom:
+                del masked_batch, out
+                torch.cuda.empty_cache()
+                log.warning("CUDA OOM on a %d-token micro-batch at step %d; every rank "
+                            "dropped it and training continues. Lower token_budget if "
+                            "this repeats.", batch.n_tokens, self.step)
             return None
         logits = self.head(out, self.model.embedding_weight, sel)
         targets = masked.labels[sel]
@@ -297,7 +340,9 @@ class PreTrainer:
             pred = self.head.reconstruct_text(out, text_idx)
             text_mse = text_mse_loss(pred, self._text_targets(out, text_idx))
             loss = ce + self.config.text_loss_weight * text_mse
-        if self.config.nan_skip and not torch.isfinite(loss):
+        local_nan = self.config.nan_skip and not bool(torch.isfinite(loss))
+        if self._agree(local_nan):
+            agg["_local_nan"] = local_nan  # only the offending rank dumps the batch
             return False
         self.fabric.backward(loss / accum)
         with torch.no_grad():
@@ -329,10 +374,14 @@ class PreTrainer:
         for mb in micro_batches:
             result = self._micro_backward(mb, accum, agg)
             if result is False:  # non-finite loss → dump + skip the whole window
-                self._dump_debug(agg["_last_batch"], agg["_last_masked"])
+                if agg.get("_local_nan", True):  # all ranks skip; only the bad one dumps
+                    self._dump_debug(agg["_last_batch"], agg["_last_masked"])
                 for opt in self.optimizers:
                     opt.zero_grad(set_to_none=True)
                 return {"loss": float("nan"), "skipped": 1.0}
+        # Every branch above is unanimous (see _agree), so `contributing` is
+        # identical on all ranks — this early return cannot strand a rank in a
+        # collective that the others already left.
         if agg["contributing"] == 0:
             return None
         # Each micro-batch scaled its loss by 1/accum at backward time, but a micro-batch
@@ -345,8 +394,10 @@ class PreTrainer:
         # A finite loss can still produce non-finite grads (e.g. bf16 backward
         # overflow); treat that like a NaN loss (dump + skip) so a transient
         # overflow does not abort the run.
-        if self.config.nan_skip and not self._grads_finite():
-            self._dump_debug(agg["_last_batch"], agg["_last_masked"])
+        local_bad_grads = self.config.nan_skip and not self._grads_finite()
+        if self._agree(local_bad_grads):
+            if local_bad_grads:
+                self._dump_debug(agg["_last_batch"], agg["_last_masked"])
             for opt in self.optimizers:
                 opt.zero_grad(set_to_none=True)
             return {"loss": avg_loss, "skipped": 1.0}
@@ -441,6 +492,8 @@ class PreTrainer:
         data_iter = iter(loader)
         self._epoch_produced = False
         accum = max(1, self.config.grad_accum_steps)
+        # Config may arrive from YAML/JSON as a list; membership tests want a set.
+        ckpt_at_steps = {int(s) for s in (self.config.checkpoint_at_steps or ())}
 
         def _next_window() -> list[PackedBatch]:
             # Gather `accum` micro-batches for one optimizer step, rolling the epoch
@@ -473,22 +526,21 @@ class PreTrainer:
             window = _next_window()
             try:
                 metrics = self._train_step(window)
-            except torch.cuda.OutOfMemoryError:
-                # Clear transient fragmentation and retry once; if it still does not
-                # fit, fail with an actionable message rather than a raw CUDA error
-                # (training-time recovery is a token_budget / grad_accum choice).
+            except torch.cuda.OutOfMemoryError as e:
+                # A forward OOM is already handled inside _micro_backward, unanimously.
+                # Anything reaching here came from the backward, where the offending rank
+                # has consumed part of the gradient all-reduce stream — retrying it alone
+                # would deadlock the group, so fail fast with an actionable message
+                # instead of hanging until the NCCL watchdog fires.
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-                try:
-                    metrics = self._train_step(window)
-                except torch.cuda.OutOfMemoryError as e2:
-                    peak = max(b.n_tokens for b in window)
-                    raise RuntimeError(
-                        f"CUDA OOM on a {peak}-token micro-batch at step {self.step}; lower "
-                        f"TrainConfig.token_budget (currently {self.config.token_budget}) "
-                        f"or raise grad_accum_steps, or use a larger GPU."
-                    ) from e2
-                log.warning("CUDA OOM at step %d; cleared cache and retried successfully", self.step)
+                peak = max(b.n_tokens for b in window)
+                raise RuntimeError(
+                    f"CUDA OOM in the backward of a {peak}-token micro-batch at step "
+                    f"{self.step}; lower TrainConfig.token_budget (currently "
+                    f"{self.config.token_budget}) or raise grad_accum_steps, or use a "
+                    f"larger GPU."
+                ) from e
             if metrics is None:
                 continue
             self.step += 1
@@ -529,9 +581,10 @@ class PreTrainer:
                         f"{metrics['tokens_per_sec']:,.0f} tok/s  eta {eta_min:.1f}m",
                         file=sys.stderr, flush=True,
                     )
-            if (time.time() - last_ckpt) / 60.0 >= self.config.checkpoint_every_min:
+            if (self.step in ckpt_at_steps
+                    or (time.time() - last_ckpt) / 60.0 >= self.config.checkpoint_every_min):
                 self.save_checkpoint(loader, "last.pt")
-                last_ckpt = time.time()
+                last_ckpt = time.time()  # an aimed checkpoint also restarts the cadence
         self.save_checkpoint(loader, "last.pt")
         return self.run
 

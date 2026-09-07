@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +15,7 @@ from pragmatiq import api
 from pragmatiq.data.dataset import DynamicBatchSampler, ShardDataLoader, ShardDataset
 from pragmatiq.data.tokenizer import PragmaTokenizer
 from pragmatiq.experiments.run import Run, list_runs
-from pragmatiq.experiments.tracking import MetricLogger
+from pragmatiq.experiments.tracking import MetricLogger, _is_rank_zero
 from pragmatiq.models.pragmatiq import ModelConfig, PragmaModel
 from pragmatiq.training.optim import (
     Muon,
@@ -160,6 +161,28 @@ class TestPretrainer:
         assert ckpt["tokenizer_hash"] == tok.content_hash
         assert "masking_gen" in ckpt["rng"] and "torch" in ckpt["rng"] and "numpy" in ckpt["rng"]
         ds.close()
+
+    def test_checkpoint_at_steps(self, shards: Path) -> None:
+        # A wall-clock cadence cannot be aimed at a specific step, so named steps
+        # get their own checkpoint even when the timer is nowhere near due.
+        tok = PragmaTokenizer.load(shards / "tok" / "tokenizer")
+        run = Run.create("ckpt_at", {}, 0, tok.content_hash, shards / "runs",
+                         tokenizer_src=shards / "tok" / "tokenizer")
+        trainer, loader, ds = _nano(tok.content_hash, 4, run, tok.vocab_size, shards,
+                                    checkpoint_at_steps=(2,))
+        saved_at: list[int] = []
+        real_save = trainer.save_checkpoint
+
+        def spy(loader_, filename):
+            saved_at.append(trainer.step)
+            return real_save(loader_, filename)
+
+        trainer.save_checkpoint = spy  # type: ignore[method-assign]
+        trainer.fit(loader)
+        ds.close()
+        # step 2 from the named list, step 4 from fit()'s closing checkpoint; the
+        # 1000-minute cadence must not have fired.
+        assert saved_at == [2, 4], saved_at
 
     def test_resume_bit_exact(self, shards: Path) -> None:
         tok = PragmaTokenizer.load(shards / "tok" / "tokenizer")
@@ -396,6 +419,62 @@ class TestPretrainer:
         runs = list_runs(shards / "runs")
         assert len(runs) >= 1
         assert all("name" in r and "git_hash" in r for r in runs)
+
+
+# ---------------------------------------------------------------- metric logger
+class _FakeWandb:
+    def __init__(self) -> None:
+        self.inits = 0
+
+    def init(self, **kw: object) -> None:
+        self.inits += 1
+
+    def log(self, *a: object, **k: object) -> None:
+        pass
+
+    def finish(self) -> None:
+        pass
+
+
+class TestMetricLoggerRanks:
+    """Only rank 0 may ``wandb.init``.
+
+    The launcher re-runs the entry point per rank, and only rank 0 ever logs, so
+    the other ranks would add empty runs — and under an explicit
+    ``WANDB_RUN_ID`` they would all claim the same id.
+    """
+
+    @pytest.mark.parametrize("env,expected", [
+        ({}, True),
+        ({"RANK": "0", "LOCAL_RANK": "0"}, True),
+        ({"LOCAL_RANK": "3"}, False),
+        ({"RANK": "6"}, False),
+        ({"SLURM_PROCID": "1"}, False),
+    ])
+    def test_is_rank_zero(self, monkeypatch: pytest.MonkeyPatch,
+                          env: dict[str, str], expected: bool) -> None:
+        for v in ("RANK", "LOCAL_RANK", "SLURM_PROCID"):
+            monkeypatch.delenv(v, raising=False)
+        for k, val in env.items():
+            monkeypatch.setenv(k, val)
+        assert _is_rank_zero() is expected
+
+    def test_only_rank_zero_inits_wandb(self, tmp_path: Path,
+                                        monkeypatch: pytest.MonkeyPatch) -> None:
+        fake = _FakeWandb()
+        monkeypatch.setitem(sys.modules, "wandb", fake)
+        for v in ("RANK", "LOCAL_RANK", "SLURM_PROCID"):
+            monkeypatch.delenv(v, raising=False)
+
+        MetricLogger(tmp_path / "r0", tensorboard=False, wandb=True).close()
+        assert fake.inits == 1
+
+        monkeypatch.setenv("LOCAL_RANK", "5")
+        log = MetricLogger(tmp_path / "r5", tensorboard=False, wandb=True)
+        log.log(1, {"loss": 1.0})  # JSONL still written on non-zero ranks
+        log.close()
+        assert fake.inits == 1
+        assert (tmp_path / "r5" / "metrics.jsonl").read_text().strip() != ""
 
 
 # ---------------------------------------------------------------- determinism

@@ -142,6 +142,28 @@ class TestApiTokenizerCompatibility:
         with pytest.raises(ValueError, match="tokenizer hash mismatch"):
             api.embed(mismatched_tok, run_dir)
 
+    def test_probe_embeds_only_labeled_users(self, trained, monkeypatch) -> None:
+        """A 1M-user eval shard only has ~10% labeled rows; forwarding everyone is wasted."""
+        work, run_dir = trained
+        from pragmatiq.training.probe import _load_label_table
+
+        label_path = work / "raw" / "labels" / "default_12m.parquet"
+        labeled, _, _ = _load_label_table(label_path)
+        seen: dict[str, list[str] | None] = {}
+
+        class _Captured(Exception):
+            pass
+
+        def fake_embed_users(model, dataset, **kwargs):  # noqa: ANN001, ANN003
+            seen["user_ids"] = kwargs.get("user_ids")
+            raise _Captured
+
+        monkeypatch.setattr("pragmatiq.training.probe.embed_users", fake_embed_users)
+        with pytest.raises(_Captured):
+            api.probe(work / "tok", run_dir, label_path, with_baseline=False)
+        assert seen["user_ids"] == labeled
+        assert seen["user_ids"]  # the label table is non-empty
+
     def test_probe_rejects_mismatched_shards_before_embedding(
         self, trained, mismatched_tok: Path, monkeypatch
     ) -> None:
