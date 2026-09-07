@@ -76,6 +76,7 @@ _RESUME_OPERATIONAL_KEYS = {
     "log_every",
     "checkpoint_every_min",
     "checkpoint_at_steps",
+    "max_batch_tokens",  # see _CHECKPOINT_OPERATIONAL_KEYS for why this is waived
     "verbose",
     "wandb",
     "wandb_project",

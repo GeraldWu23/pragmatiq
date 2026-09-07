@@ -98,6 +98,11 @@ _CHECKPOINT_OPERATIONAL_KEYS = {
     "log_every",
     "checkpoint_every_min",
     "checkpoint_at_steps",
+    # Not purely operational: capping batch length drops a few batches and so
+    # perturbs the stream. Waived deliberately, because the cap exists to rescue
+    # a run whose only alternative is to die on an unrecoverable OOM — refusing
+    # the resume would mean abandoning the run instead.
+    "max_batch_tokens",
     "verbose",
     "wandb",
     "wandb_project",
@@ -132,6 +137,14 @@ class TrainConfig:
 
     max_steps: int = 1000
     token_budget: int = 16_384
+    # Hard ceiling on a micro-batch's event+profile tokens, or None for no cap.
+    # token_budget alone does not bound batch size: a user whose own history
+    # exceeds it becomes a batch of one, of unbounded length (see the
+    # `t >= budget` branch in DynamicBatchSampler._plan), and memory scales with
+    # batch tokens — so a handful of very long users can OOM a rank while every
+    # normal step sits at half the card. Batches above the cap are dropped
+    # unanimously (all ranks, via _agree) before the forward runs.
+    max_batch_tokens: int | None = None
     # Micro-batches accumulated per optimizer step. The effective batch is
     # grad_accum_steps × token_budget × world_size, so a large, stable batch can be
     # reached on a memory-bound device without raising token_budget (the per-forward
@@ -300,6 +313,20 @@ class PreTrainer:
         up contributing, :meth:`_train_step` rescales the accumulated gradient to the mean
         over the contributing ones, so the step matches a single batch of that size.
         """
+        # Drop over-long batches before anything touches the GPU. An OOM in the
+        # backward is unrecoverable under DDP (the offending rank has already
+        # consumed part of the gradient all-reduce stream), so the only safe
+        # handling is to never start one — hence a length cap rather than a
+        # try/except. Voted on so the decision is identical on every rank.
+        cap = self.config.max_batch_tokens
+        if cap is not None:
+            local_big = batch.token_budget() > cap
+            if self._agree(local_big):
+                if local_big:
+                    log.warning("dropping a %d-token micro-batch at step %d "
+                                "(max_batch_tokens=%d); every rank sat it out",
+                                batch.token_budget(), self.step, cap)
+                return None
         batch = batch.to(self.fabric.device)
         masked = self.masker(batch, self.gen)
         agg["_last_batch"], agg["_last_masked"] = batch, masked  # for the NaN debug dump
