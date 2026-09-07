@@ -501,8 +501,33 @@
       - `_micro_backward`：前向套 `try/except torch.cuda.OutOfMemoryError`，OOM 只置 `local_oom` 标志，**复用原有那次 `_agree` 投票**（OOM 的 rank 此刻发出的集合通信数与其余 rank 完全一致，seq 天然对齐）；任一 rank OOM ⇒ 全体丢弃这个 micro-batch、`empty_cache()`、`_train_step` 返回 `None`、`fit` 跳过该 step。14 万步里丢一两个 batch 可忽略。
       - `fit()`：删掉本地重试。能走到这里的只剩**反向**里的 OOM——那时出事的 rank 已经吃掉了一部分梯度 all-reduce 流，单独重试必死锁，改为立刻 `RuntimeError` 报错退出（fail fast 而不是 hang 30 min）。
     - **附带护栏**：启动再加 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`，减少长跑碎片化导致的 OOM。
+    - **2026-09-07 16:33，step 64_004 再死一次**：长用户带里 `max_batch_tokens` 丢掉若干 16–26k batch 之后，flight recorder 又是同一 SeqNum 两种 op——rank 4 在 `model()` 的 DDP `BROADCAST(66400)`，其余 rank 在 `_agree` 的 `ALLREDUCE(numel=1)`。后者不是投票本身，是 Fabric `_sync_ddp` 在 `all_reduce` 前面多插的 `barrier`（NCCL 里 barrier 就是 numel=1 的 allreduce）。`_agree` 已改成单次 `torch.distributed.all_reduce(MAX)`，不再走 Fabric。此前 nvidia-smi 八卡 100% util / ~90 W 就是这次 NCCL 空转，不是在算 16k attention。
     - **定点 checkpoint**：新增 `TrainConfig.checkpoint_at_steps`（按步号存，叠加在 `checkpoint_every_min` 的时间节奏之上；已加入两处 `*_OPERATIONAL_KEYS` 白名单，故旧 checkpoint 仍能续跑）。`configs/pretrain_byo_large.yaml` 设 `[63560]`：前三次都因为 30 min 节奏的 ckpt 停在 ~62_600，每次续跑要白跑 1000 步才回到雷点，现在改成 40 步。
-    - **`token_budget` 不是元凶**：`_plan` 只在打包多个用户时才受预算约束，单个用户超预算会自成一个不限长度的 batch（上限由 tokenize 期的 `max_events_per_user=6500 × max_event_tokens=24 = 156k` 决定，可达预算的 12 倍）。调小 `token_budget` 对这种单人巨型 batch 无效、只损吞吐；根治要重新 tokenize，代价是作废现有 shard 与 checkpoint，故不做。离线定位工具见 `scripts/byo_batch_token_probe.py`（CPU 重放 `_plan`，几分钟列出所有超预算 batch 落在哪个 rank 的哪一步）。
+19. **第四次（2026-09-07 15:10，step 63_615）——OOM 现形，改为长度上限**：修复后不再挂 30 min，而是立刻 fail fast 并打出真因：`OutOfMemoryError: Tried to allocate 270.00 MiB. GPU 6 ... 79.12 GiB in use`，`RuntimeError: CUDA OOM in the backward of a 26000-token micro-batch at step 63615`。
+    - **两点确认**：① 上次死在 63_601、这次跑到 63_615，说明**前向** OOM 的全体投票已生效（`_micro_backward` 里那条路把 63_601 接住了）；② 现在暴露的是**反向**里的 OOM，即口径 18 里故意做成报错退出的那条路——DDP 下反向 OOM 不可恢复（出事的 rank 已消费了部分梯度 all-reduce 流），所以唯一安全的处理是**根本不让它开始**。
+    - **定点 checkpoint 已验证**：`last.pt` 落盘于 15:08:47 = step 63_560，续跑只差 55 步到雷点（原来要白跑 1000 步）。
+    - **修复：`TrainConfig.max_batch_tokens`**（None = 关闭，保持既有行为）。在 `_micro_backward` 最开头、任何数据上卡之前判 `batch.token_budget() > cap`，并走同一个 `_agree` 投票，故八卡决定一致、不会错位。超限 batch 全体丢弃，`_train_step` 返回 `None`，该 step 不计数。
+    - **阈值 16_000 的算法**：正常步峰值 46.85 GiB @ 预算 12_800；出事 batch ≈26_500 token @ 77.28 GiB ⇒ 斜率 ≈2.22 MiB/token、基座 ≈18.4 GiB。16_000 ⇒ 预计 ≈54 GiB，79 GiB 卡上余量充足。当时以为「只丢极少数超长用户」，**实测并非如此，见口径 21**。
+    - **口径妥协（须知）**：`max_batch_tokens` 严格说会改变 batch 流（丢了几个 batch），并非纯运行期参数，但仍加进了两处 `*_OPERATIONAL_KEYS` 白名单——否则旧 checkpoint 会因配置不一致拒绝续跑，代价是整轮作废。已在代码注释里写明这是有意豁免。
+    - **长期正解**：下次重建语料时把 tokenize 期的 `max_events_per_user` 从 6500 降下来（按长度截断保留近期行为），而不是在训练期丢用户；现在改它要重新 tokenize 全量、作废 shard 与 checkpoint，故不做。
+
+20. **第五次（2026-09-07 15:31 启动，wandb `offline-run-20260907_153159-3r1zbv7b`）——修复生效，但超长用户是「一整段」不是「几个点」**：顺利跨过 63_615，无 hang、无报错，同步命令 `sh logs/sync_wandb.sh byo_applied_large offline-run-20260907_153159-3r1zbv7b`。
+    - **丢弃实测（step 63_615→63_686）**：339 次丢弃、覆盖 55 个步号；被丢 batch 的 token 数 min 16_008 / median 19_649 / max 28_556。单个步号下丢弃数可超过 8（最多 24），因为丢掉的 window 不推进 `self.step`，同一步号下可能连丢两三个 window 才成一个——不是异常。
+    - **吞吐代价**：36_378 → 32_063 → 28_180 → 24_921 tok/s（每 20 步一档，持续下滑），ETA 从 ~2_600 min 涨到 ~4_400 min。
+    - **成因（推断，待 probe 证实）**：`_plan` 按 `np.unique(self.bands)` **升序**遍历 band，所以最长的用户全部聚在每个 epoch 的**末尾**。epoch 0 = 69_112 步，现在 63_686 正好进入最后那个超长 band ⇒ 这是一段几千步的尾巴，而非孤立雷点；epoch 1 重排后同一个 band 仍会落在末尾，即这批用户两个 epoch 都会被丢。
+    - **待定选项**（按代价排序）：① 什么都不做，接受丢掉最长 band 的大部分（当前状态）；② 把 cap 抬到 20_000（预计峰值 ≈62.8 GiB，仍有余量；median 19_649 ⇒ 约能救回一半被丢 batch），代价是再续跑一次；③ 用 `scripts/byo_batch_token_probe.py` 先量清这条尾巴到底多长、涉及多少用户，再决定 ①/②。**若这批超长用户在下游 probe 里重要（他们是行为最丰富的老客），②/③ 值得做。**
+
+21. **实验七 v2 的决定（2026-09-07 定）——按 token 硬封顶 + 重新 tokenize + 从第 0 步重训**。当前这轮 `byo_applied_large` 让它带着 `max_batch_tokens=16000` 跑完（ETA 约 73 h），切分/封顶只作用于**下一轮**。
+    - **新增 `TokenizerConfig.max_tokens_per_user`**（默认 `None` = 关闭，其他实验不受影响）。位置在 `encode()` 收尾、profile cap 之后：`room = cap - len(pk_l) - 1`（`[USR]` 占一格），再用 `searchsorted(offsets, len(k_l) - room)` 找到最早那个「后缀恰好装得下」的事件，**丢最老的**、保留近期，与 `max_events_per_user` 的取向一致。
+    - **为什么截后缀比按时间截简单**：`time_log` 以最后一个事件为参照、`prof_time_log` 以 `as_of` 为参照，截前缀两个参照点都不动，所以**不需要重算任何时间编码**（`truncate_record` 那套重算逻辑在这里用不上），只需切数组并把 `event_offsets` 减去起点。
+    - **取值 12800 = `token_budget`**：这样「没有任何用户能单独超过一个 batch」变成**数据的性质**，而不是训练期要靠 `max_batch_tokens` 去兜的运行时行为；`_plan` 里那条「单人超预算自成一 batch」的分支再也不会触发，显存峰值锁在实测的 46.85 GiB。日后想抬 `token_budget` 换吞吐**不需要再重新 tokenize**（cap 只需 ≤ budget）。
+    - **必须重新 fit，不能用 `--tokenizer-dir`**：`PragmaTokenizer.load` 会从 `tokenizer.json` 读回**旧的** config，新 cap 不会生效。所以走 `--config configs/data/tokenizer_byo_applied_v2.yaml`。
+    - **v2 tokenizer 配置的来源**：读 `runs/byo_applied_large/tokenizer/tokenizer.json` 里 `state["config"]` 反查出上一轮实际用的就是 `configs/data/tokenizer.yaml`（`n_buckets=64` / `categorical_threshold=1000` / `target_vocab=28000` 吻合）。v2 = 该文件逐字复制 + 一行 `max_tokens_per_user: 12800`，其余不动，保证两代数据可比。
+    - **`tokenizer_hash` 会变**（`content_hash` 覆盖 `_state()`，而 `_state()` 含 config），故现有 checkpoint 按铁律 3 会被拒绝 ⇒ **必须从第 0 步重训**。这也是为什么先让当前这轮跑完再切换。
+    - **命名（避免与 `byo_applied_large` 混淆）**：分片 `tokenized_byo_applied_train_v2`，run 名 `byo_applied_large_v2`，训练配置 `configs/pretrain_byo_large_v2.yaml`（待建）。
+    - **步数要重算**：封顶后每 epoch 的总 token 数会比 4.711B 略少（只有超长尾被截），实测 packing 后再定 `max_steps`，不要直接照抄 140_000。
+
+22. **`token_budget` 不是元凶**：`_plan` 只在打包多个用户时才受预算约束，单个用户超预算会自成一个不限长度的 batch（上限由 tokenize 期的 `max_events_per_user=6500 × max_event_tokens=24 = 156k` 决定，可达预算的 12 倍）。调小 `token_budget` 对这种单人巨型 batch 无效、只损吞吐；根治要重新 tokenize，代价是作废现有 shard 与 checkpoint，故不做。离线定位工具见 `scripts/byo_batch_token_probe.py`（CPU 重放 `_plan`，几分钟列出所有超预算 batch 落在哪个 rank 的哪一步）。
 
 ## Todo
 
@@ -536,7 +561,8 @@
 - [x] **实验七**：全量脚本 `scripts/byo_applied_prepare.py`（用户在 3.3 跑）
 - [x] **实验七**：`validate` 默认 2M（train+probe）0 error
 - [x] **实验七**：tokenize train（17.6M 序列，4.711B event tok）
-- [ ] **实验七**：`pretrain` large（`configs/pretrain_byo_large.yaml`，140k steps ≈ 2 epoch）—— 首跑 2026-09-06 01:10 挂在 63_600 步，2026-09-07 两次续跑同点复现；死因已由 flight recorder 定位为「rank 6 前向 OOM + 本地重试导致 DDP 集合通信错位」（口径 18），修复已上远端，待第四次 `--resume auto` 续跑验证
+- [ ] **实验七 v2**：`max_tokens_per_user=12800` 已加（`configs/data/tokenizer_byo_applied_v2.yaml`）；待 `tokenize` → `tokenized_byo_applied_train_v2`，再建 `configs/pretrain_byo_large_v2.yaml` 并以 run 名 `byo_applied_large_v2` 从第 0 步重训（口径 21）
+- [ ] **实验七**：`pretrain` large（`configs/pretrain_byo_large.yaml`，140k steps ≈ 2 epoch）—— 首跑 2026-09-06 01:10 挂在 63_600 步，2026-09-07 两次续跑同点复现；死因已由 flight recorder 定位为「rank 6 前向 OOM + 本地重试导致 DDP 集合通信错位」（口径 18）；第四次续跑不再 hang，直接暴露反向 OOM（26_000-token 单人 batch，口径 19），已加 `max_batch_tokens=16000` 长度上限；**第五次（15:31 启动）已跨过雷点、正常训练中**，但代价是最长 band 的大部分被丢、吞吐降到 ~25k tok/s（口径 20，含待定选项）
 - [ ] **实验七**：决定续跑口径 —— A) `--resume auto` 补满 140k（+38.4h，拿满 2 epoch + 完整退火）；B) 把 YAML `max_steps` 改 70000 再 `--resume auto --config …`，用剩 ~6.4k 步把 LR 从 0.654 退到 0（+3.2h，得到 ≈1 epoch 的退火 ckpt）；C) 直接用当前未退火 ckpt 进 probe（最省，但 mid-cosine ckpt 下游通常偏弱）。`max_steps` 在 `_RESUME_OPERATIONAL_KEYS` 里，改它不触发 resume 配置校验；`pretrain` CLI **没有** `--max-steps`，只能改 YAML
 - [ ] **实验七**：tokenize probe（`--tokenizer-dir` 复用 train）→ probe
 - [ ] **实验五下一步**：把截断后的用户向量落成变量（`eval_ts` 截断，不要走 `api.embed`），叠到现有特征上看增量 AUC/KS
