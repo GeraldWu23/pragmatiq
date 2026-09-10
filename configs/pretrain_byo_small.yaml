@@ -1,0 +1,20 @@
+# BYO byo_500k smoke run: PRAGMA-S (~10M) on 8 GPUs.
+# Data: ~185M budgeted tokens/epoch (129.4M event + ~55M profile).
+# 8 × token_budget 16384 = 131_072 tokens/step ⇒ 1 epoch ≈ 1_410 steps.
+# 3000 steps ≈ 2.1 epochs ≈ 393M tokens seen.
+max_steps: 3000
+token_budget: 16384
+devices: 8
+warmup_steps: 150       # 5% of max_steps
+lr_muon: 0.003
+lr_adamw: 0.0003
+weight_decay: 0.01
+grad_clip: 1.0
+checkpoint_every_min: 15.0
+log_every: 20
+seed: 0
+deterministic: false
+nan_skip: true
+verbose: true
+wandb: true
+wandb_project: pragmatiq-byo

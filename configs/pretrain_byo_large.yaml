@@ -1,0 +1,42 @@
+# Experiment 7: PRAGMA-L (~1B) on apply-level train (byo_applied_train).
+#
+# Manifest (tokenized_byo_applied_train):
+#   17_612_128 sequences / 990_624_022 events / 4_711_534_925 event tokens
+#   vocab from fit: 7074 (297 BPE); tokenizer_hash=26e61241…
+#   ~11.15M of 28.76M kept applies had no pre-apply events and were not encoded.
+#
+# token_budget 12800 is token_budget_for("cuda", "large", mem_gib=80).
+# Do not copy the medium 30720 / 50_000 pair.
+#
+# Epoch math uses the packing fill from byo_500k_small (67% of budget is
+# event tokens; the rest is profile + [USR] + pad). 12800 × 0.67 ≈ 8576
+# event tokens/rank/step → 8 ranks ≈ 68_608 / step → 1 epoch ≈ 68_700 steps.
+# 2 epochs (~140k) so a 1B model sees ~9.4B event tokens (~9 tok/param);
+# Chinchilla 20 tok/param would need ~4 epochs and only repeats this corpus.
+max_steps: 140000
+token_budget: 12800
+# token_budget does not bound a single oversized user's batch. Step 63_615 fed
+# rank 6 a 26_000-token batch and OOM'd its backward (77.28 of 79.32 GiB), while
+# normal steps peak at 46.85 GiB. Fitting mem ~ 18.4 GiB + 2.22 MiB/token, a
+# 16_000-token cap peaks near 54 GiB — comfortable margin, and it only drops the
+# rare users above 1.25x budget.
+max_batch_tokens: 16000
+devices: 8
+warmup_steps: 7000
+lr_muon: 0.003
+lr_adamw: 0.0003
+weight_decay: 0.01
+grad_clip: 1.0
+checkpoint_every_min: 30.0
+# Step 63_601 holds a single-user batch that OOMs one rank (口径 18): three runs
+# died there, and each resume restarted from the 30-min-cadence checkpoint at
+# ~62_600 and had to re-walk 1000 steps. Park one right before it so a fourth
+# failure costs 40 steps, not 1000.
+checkpoint_at_steps: [63560]
+log_every: 20
+seed: 0
+deterministic: false
+nan_skip: true
+verbose: true
+wandb: true
+wandb_project: pragmatiq-byo

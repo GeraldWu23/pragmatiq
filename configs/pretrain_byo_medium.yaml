@@ -1,0 +1,29 @@
+# BYO full-data run: PRAGMA-M (~100M) on 8 GPUs, ~1 epoch over the train split.
+#
+# Sizing anchor from runs/byo_500k_small (same data distribution): the sampler
+# packs 10_922 tokens/rank/step at token_budget 16384 (67% of the budget), which
+# reproduced epoch=2 at step 3000 over 129.4M event tokens. Scaling that:
+#   token_budget 30720 → ~21k tokens/rank/step → ~165k tokens/step on 8 ranks
+#   train split ≈ 10.2B event tokens → ~1 epoch ≈ 62k steps
+# 50_000 steps is ~0.8 epoch, already 4x the ~2B tokens a 100M model needs at
+# 20 tokens/param, so a second epoch buys little.
+#
+# token_budget 30720 is what token_budget_for("cuda", "medium", mem_gib=80)
+# recommends; the 16384 run peaked at 16.8 GB, so this stays inside the envelope
+# the library sizes for rather than guessing a power of two above it.
+max_steps: 50000
+token_budget: 30720
+devices: 8
+warmup_steps: 2500      # 5% of max_steps
+lr_muon: 0.003
+lr_adamw: 0.0003
+weight_decay: 0.01
+grad_clip: 1.0
+checkpoint_every_min: 30.0
+log_every: 20
+seed: 0
+deterministic: false
+nan_skip: true
+verbose: true
+wandb: true
+wandb_project: pragmatiq-byo
