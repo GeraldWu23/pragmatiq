@@ -353,7 +353,10 @@ the trainer combines the two terms:
 loss = CE + λ · MSE        # λ = text_loss_weight, default 1.0
 ```
 
-(`pragmatiq/training/pretrainer.py`). `feed_text` gates which text tokens may
+(`pragmatiq/training/pretrainer.py`). A step-level schematic of
+`_train_step` / `_micro_backward` (mask → forward → head → backward, including
+the DDP `_agree` votes) is in [`docs/assets/pretrainer-train-step.svg`](assets/pretrainer-train-step.svg)
+([PNG](assets/pretrainer-train-step.png)). `feed_text` gates which text tokens may
 still supply their embedding to the input — every text token except those masked
 or `[UNK]`-dropped this step — so the model must reconstruct the hidden ones. The
 frozen encoder is never trained or saved; its outputs are the regression targets.

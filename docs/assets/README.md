@@ -5,6 +5,9 @@
 
 These assets are original Dynamiq project assets for pragmatiq.
 
+Training-loop schematic (mask / forward / backward):
+`pretrainer-train-step.svg` and `pretrainer-train-step.png`.
+
 They do not include Revolut logos, Revolut trade dress, or figures copied from
 the PRAGMA paper. PRAGMA and Revolut are referenced only for scholarly
 attribution to arXiv:2604.08649. No affiliation, endorsement, trademark license,

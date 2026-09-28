@@ -19,7 +19,7 @@
 | 论文主结果口径          | 相对提升 `(x/baseline − 1)%`；Table 2 对照 **内部 task-specific / 产线模型**（未公开算法与绝对分）                                                                                        |
 | 本仓默认验收           | 合成数据上 probe（默认 GBDT）vs **同一分类器的 raw-count baseline**；看 ROC-AUC / PR-AUC 差值                                                                                        |
 | 当前机器环境（3.3 / h1） | 10.131.3.3；conda-pack 环境 `~/envs/py311`（Python 3.11.15）；`pragmatiq==0.1.0b4`；`torch 2.6.0+cu124`；8×A100-SXM4-80GB                                                 |
-| 当前大任务状态          | **阶段 1 预训练已完成**：`runs/8gpu_medium_10h` 训满 `max_steps=30000`，`checkpoints/last.pt` 存在（~646MB，2026-08-05）；**阶段 2（embed + probe）尚未跑**                                |
+| 当前大任务状态          | v1 `byo_applied_large` 已训完。实验八 OOT probe 可继续用 v1。**新 pretrain 必须先做实验九**：计数 `force_numeric`；`gift_name` / `archive_title2/3` / `title` 走 BPE；`product_id` 保持类别。tokenize 先在 train 内用 9 月当假 OOT 看 UNK，过门再把 9 月编进同一套 1–8 月 tokenizer。 |
 
 
 ### 论文关键位置（不贴原文，只指路）
@@ -43,7 +43,7 @@
 
 | 主题                  | 路径                                                                                                           |
 | ------------------- | ------------------------------------------------------------------------------------------------------------ |
-| 架构说明（教学向）           | `docs/architecture.md`                                                                                       |
+| 架构说明（教学向）           | `docs/architecture.md`；`_train_step` 示意图：`docs/assets/pretrainer-train-step.svg`                         |
 | 公共 API / CLI        | `pragmatiq/api.py`，`pragmatiq/cli.py`                                                                        |
 | 数据契约                | `pragmatiq/data/schema.py`，`pragmatiq/validate.py`；README「Using your own data」                               |
 | 合成数据                | `pragmatiq/data/synthetic/`                                                                                  |
@@ -383,7 +383,7 @@
 
 实验五/六的序列键是 **uid**（一个用户一条历史）。这一组要训更大的模型（`large`，约 1B，`configs/model/large.yaml`），并且换更大的训练数据。
 
-**备忘**：更大的源表 + `large`。probe 留最近三个月全部进件并冻结这些人；train 只在其余人上按人去重。序列键仍是 `apply_id` 写入 `user_id` 槽。先抽样确认再写全量脚本。
+**备忘**：更大的源表 + `large`。probe 留最近三个月全部进件并冻结这些人；train 只在其余人上按人去重。序列键仍是 `apply_id` 写入 `user_id` 槽。v1 预训练已于 2026-09-09 训满 140k 并写出 `last.pt`；下游时间切分 probe 见实验八，不要续训这一份。
 
 先做数据 overview，再谈 tokenize / 划分 / 预训练。overview 只求看清长什么样：随机抽 **10 万** profiles；events（36 亿行 / 33.49 GB）**不全表扫描**，只随机读若干 row group 再抽 200 万行。1M profiles + `is_in` 全扫 events 实测约 1h，这条路径目标 <10 min。notebook：3.3 `pragmatiq/notebooks/07_byo_applied_overview.ipynb`。不要用 `*_0811`。
 
@@ -411,7 +411,7 @@
 | 全量前处理 → validate                                       | 默认 2M 已过 | train/probe 各 0 error；warn=截断 2M + `byapplyid` 未知 task |
 | train 事件 vs 申请时点（随机 RG）                                 | 已过  | seed=4，12 个 events RG，786_432 行 / 12_963 进件，全部 `ts < apply_date`；`as_of` 对齐 |
 | tokenize                                               | train 完成 | 17_612_128 序列 / 4304 shards / 4.711B event tok / vocab 7074；约 1115 万件无申请前事件未入分片 |
-| pretrain `large`                                       | **中断@63_600/140_000** | 跑了 31.98h 被外部杀掉（无 traceback、无 `debug/`、无收尾 ckpt）；`last.pt` 7.38 GB ≈ step 62.6k、`lr_factor=0.654` 未退火。曲线见下 |
+| pretrain `large`                                       | **已完成 140_000/140_000** | 2026-09-09 09:51 收尾；`last.pt` 7.38 GB 与日志同秒；CLI `steps: 140000`。末步 loss **1.230** / mlm_acc **0.989** / `lr_factor=0.100`（cosine 走完）。0 次 NaN skip。超长 batch 仍按 `max_batch_tokens=16000` 丢到 ~129k（epoch 1 尾巴，口径 20）。 |
 
 
 **明细（有结果后补）**
@@ -429,7 +429,7 @@
 | 运行                  | 模型                                 | 卡数     | max_steps | 状态  | 备注        |
 | ------------------- | ---------------------------------- | ------ | --------- | --- | --------- |
 | byo_full_medium（对照） | medium ~100M                       | 8×A100 | 50_000    | 已完成 | 实验五；uid 级 |
-| 实验七 large           | large ~1B（dim=1024，depths 9/45/18） | 8×A100 | 140_000   | **中断@63_600** | `byo_applied_large`；budget 12800；实际吃 ~4.33B event tok ≈ **0.92 epoch** / ~4.3 tok/param |
+| 实验七 large           | large ~1B（dim=1024，depths 9/45/18） | 8×A100 | 140_000   | **已完成** | `byo_applied_large`；budget 12800；`last.pt` @ 2026-09-09 09:51；hash 仍是 v1 `26e61241…`（不是 v2） |
 
 
 **预训练曲线（`byo_applied_large`，run `9adarfnt`，step 1→63_600）**
@@ -453,6 +453,10 @@
 - **速率**：0.5525 步/s = 1_989 步/h；补完剩下 76_400 步需约 **38.4 h**，全程 140k ≈ 70 h。
 - 15 行缺 `loss_key`：该步没有 key 被 mask（`p_key=0.1` 偶发抽空），`_micro_backward` 只在该类型有 target 时写指标 —— 正常，不是丢数。
 - 早期 loss 先降到 1.33 再回升到 1.65，是 warmup（7k 步）内低 LR 下的假低点，LR 拉满后回升属预期，不是发散。
+
+**收尾（2026-09-09 09:51，step 140_000）**：`metrics.jsonl` 有 step 140000；日志最后心跳 `step 140000/140000  loss 1.2304  mlm_acc 0.989  31,569 tok/s  eta 0.0m`，随后 CLI 打出 `{"steps": 140000, "last_metrics": …}`——这是 `pretrain()` 正常 return 后的摘要，不是中途挂掉。`last.pt` 7.38 GB 时间戳 09:51:46 与日志 09:52:07 对齐（`fit()` 循环结束后必写一次 `last.pt`）。后 200 个 log 点（约 step 136k–140k）loss 均值 1.269、mlm_acc 均值 0.980，`lr_factor` 到余弦下限 0.10。全程无 `skipped`。`max_batch_tokens` 丢弃一直持续到 ~129k（第二个 epoch 的超长 band），之后心跳恢复到 ~31k tok/s。
+
+下游必须用 **v1** 分片 + 本 run 的 tokenizer（`26e61241…`）。`tokenized_byo_applied_train_v2`（`98429db0…`）和这份 checkpoint 对不上，`from_pretrained` 会拒载。
 
 
 ⚙️ 严格口径（agent 必读；口径变更同步改这里）
@@ -517,17 +521,120 @@
     - **成因（推断，待 probe 证实）**：`_plan` 按 `np.unique(self.bands)` **升序**遍历 band，所以最长的用户全部聚在每个 epoch 的**末尾**。epoch 0 = 69_112 步，现在 63_686 正好进入最后那个超长 band ⇒ 这是一段几千步的尾巴，而非孤立雷点；epoch 1 重排后同一个 band 仍会落在末尾，即这批用户两个 epoch 都会被丢。
     - **待定选项**（按代价排序）：① 什么都不做，接受丢掉最长 band 的大部分（当前状态）；② 把 cap 抬到 20_000（预计峰值 ≈62.8 GiB，仍有余量；median 19_649 ⇒ 约能救回一半被丢 batch），代价是再续跑一次；③ 用 `scripts/byo_batch_token_probe.py` 先量清这条尾巴到底多长、涉及多少用户，再决定 ①/②。**若这批超长用户在下游 probe 里重要（他们是行为最丰富的老客），②/③ 值得做。**
 
-21. **实验七 v2 的决定（2026-09-07 定）——按 token 硬封顶 + 重新 tokenize + 从第 0 步重训**。当前这轮 `byo_applied_large` 让它带着 `max_batch_tokens=16000` 跑完（ETA 约 73 h），切分/封顶只作用于**下一轮**。
+21. **实验七 v2 的决定（2026-09-07 定）——按 token 硬封顶 + 重新 tokenize + 从第 0 步重训**。v1 `byo_applied_large` **已于 2026-09-09 训满 140k**。v2 只加了 `max_tokens_per_user: 12800`，**`field_kind` 与 v1 相同**，解决不了实验九的 OOT UNK。**禁止在实验九落地前开 `byo_applied_large_v2`**；v2 分片作废或仅作长度对照。
     - **新增 `TokenizerConfig.max_tokens_per_user`**（默认 `None` = 关闭，其他实验不受影响）。位置在 `encode()` 收尾、profile cap 之后：`room = cap - len(pk_l) - 1`（`[USR]` 占一格），再用 `searchsorted(offsets, len(k_l) - room)` 找到最早那个「后缀恰好装得下」的事件，**丢最老的**、保留近期，与 `max_events_per_user` 的取向一致。
     - **为什么截后缀比按时间截简单**：`time_log` 以最后一个事件为参照、`prof_time_log` 以 `as_of` 为参照，截前缀两个参照点都不动，所以**不需要重算任何时间编码**（`truncate_record` 那套重算逻辑在这里用不上），只需切数组并把 `event_offsets` 减去起点。
     - **取值 12800 = `token_budget`**：这样「没有任何用户能单独超过一个 batch」变成**数据的性质**，而不是训练期要靠 `max_batch_tokens` 去兜的运行时行为；`_plan` 里那条「单人超预算自成一 batch」的分支再也不会触发，显存峰值锁在实测的 46.85 GiB。日后想抬 `token_budget` 换吞吐**不需要再重新 tokenize**（cap 只需 ≤ budget）。
     - **必须重新 fit，不能用 `--tokenizer-dir`**：`PragmaTokenizer.load` 会从 `tokenizer.json` 读回**旧的** config，新 cap 不会生效。所以走 `--config configs/data/tokenizer_byo_applied_v2.yaml`。
     - **v2 tokenizer 配置的来源**：读 `runs/byo_applied_large/tokenizer/tokenizer.json` 里 `state["config"]` 反查出上一轮实际用的就是 `configs/data/tokenizer.yaml`（`n_buckets=64` / `categorical_threshold=1000` / `target_vocab=28000` 吻合）。v2 = 该文件逐字复制 + 一行 `max_tokens_per_user: 12800`，其余不动，保证两代数据可比。
     - **`tokenizer_hash` 会变**（`content_hash` 覆盖 `_state()`，而 `_state()` 含 config），故现有 checkpoint 按铁律 3 会被拒绝 ⇒ **必须从第 0 步重训**。这也是为什么先让当前这轮跑完再切换。
-    - **命名（避免与 `byo_applied_large` 混淆）**：分片 `tokenized_byo_applied_train_v2`，run 名 `byo_applied_large_v2`，训练配置 `configs/pretrain_byo_large_v2.yaml`（待建）。
-    - **步数要重算**：封顶后每 epoch 的总 token 数会比 4.711B 略少（只有超长尾被截），实测 packing 后再定 `max_steps`，不要直接照抄 140_000。
+    - **命名（避免与 `byo_applied_large` 混淆）**：分片 `tokenized_byo_applied_train_v2`，run 名 `byo_applied_large_v2`，训练配置 `configs/pretrain_byo_large_v2.yaml`。
+    - **tokenize 已完成（2026-09-08）**：17_612_128 users / 980_690_743 events / 4_669_910_164 event tok / 4304 shards / vocab 7074 / hash=`98429db0…`。相对 v1 少约 0.88% event token、1.0% events（截的是超长用户的最老一段）。
+    - **`max_steps=137_000`**：按 v1 实测 68_172 tok/步，1 epoch ≈ 68_502 步，2 epoch ≈ 137k（不再用 140k）。warmup 仍 7000。等 v2 开训后用实际 `tokens_seen/step` 复核。
 
 22. **`token_budget` 不是元凶**：`_plan` 只在打包多个用户时才受预算约束，单个用户超预算会自成一个不限长度的 batch（上限由 tokenize 期的 `max_events_per_user=6500 × max_event_tokens=24 = 156k` 决定，可达预算的 12 倍）。调小 `token_budget` 对这种单人巨型 batch 无效、只损吞吐；根治要重新 tokenize，代价是作废现有 shard 与 checkpoint，故不做。离线定位工具见 `scripts/byo_batch_token_probe.py`（CPU 重放 `_plan`，几分钟列出所有超预算 batch 落在哪个 rank 的哪一步）。
+
+
+### 实验八：OOT 十月训头、十一/十二月评估（去训练集 uid）
+
+实验七的 probe 目录就是 OOT：日历日 `apply_date > 2025-09-30` 的全部进件，按件不去重。v1 `byo_applied_large` 已训完，这一组不再碰骨干，只在这份 OOT 里找**有标签的进件**，用时间切开 GBDT 头：10 月拟合，11/12 月评估。评估前先丢掉所有「10 月训练集里出现过的 `xy_user_id`」，避免同一个人十月进件训头、十一十二月再进评估。分片槽 `user_id` 仍是 `apply_id`，人要用 `xy_user_id`。不要走 `pragmatiq probe` 的随机 70/30。
+
+「有标签」= 该 `apply_id` 出现在 `labels_byapplyid_20260831`（已落到 `byo_applied_probe/labels/byapplyid.parquet`）。表里没有名为 `label` 的列，只有 `if_P2`…`if_P12` 与 `if_P2M2`…`if_P12M2`。月度盘点按「出现在标签表」计件；拟合头之前再锁一个 `if_*` 写成契约列 `label`。OOT 里若有 2026 年进件，本实验不进训、不进评，只可另记件数。
+
+盘点已出（2026-09-09）：10 月 **96.7 万件 / 73.9 万人** 够训头；11+12 来源 148.7 万件，去掉 10 月训头 uid 后评估还剩 **115.3 万件 / 94.4 万人**（丢掉 33.3 万件，约 22%）。量级足够，不抽样。`label` 已锁定为 **`if_P6M2`**（只留 0/1；非 0/1 行在切分时丢掉，件数会小于盘点表）。脚本 `scripts/byo_applied_oot_probe.py`。不要用 `pragmatiq probe`。
+
+OOT tokenize（复用 v1）已刷出大面积 `[UNK]` 警告，见口径 13 与实验九。本次 probe 照跑；**不要**为消警告重 fit tokenizer。
+
+**结果记录**
+
+
+| 切片 | 有标签 apply_id | 有标签 xy_user_id | 正样本 | 正样本率 | 用途 |
+| --- | --- | --- | --- | --- | --- |
+| 2025-10（OOT） | 967_364 | 738_978 | 81_207 | 8.39% | probe 头训练集 |
+| 2025-11（OOT） | 768_376 | 622_975 | 54_304 | 7.07% | 评估来源 |
+| 2025-12（OOT） | 718_413 | 587_188 | 43_190 | 6.01% | 评估来源 |
+| 11+12 去掉 10 月训头 uid 后 | 1_153_386 | 943_891 | 74_241 | 6.44% | 正式评估集（丢掉 333_403 件 / 23_253 正样本） |
+
+**2026-09-10 tokenize + split 已过**：`tokenized_byo_applied_probe` 的 `shard_manifest.json` 里 `tokenizer_hash` = `26e61241fb20…`，与 `runs/byo_applied_large/meta.json` 一致，`from_pretrained` 可载（v2 是 `98429db0…`，勿用）。分片 11_008_422 件 / 20.2 亿事件 / 98.1 亿 token，但 `_run_probe` 只把 train+eval 的 `user_id` 传给 `embed_users`，实嵌 2_120_750 件。`--phases split` 跑通：2_454_153 行标签全部落在 10/11/12、`if_P6M2` 全为 0/1，dropna / 月份筛 / 0-1 筛 / `xy_user_id` join 四步各丢 0 行，件数与上表盘点完全一致。
+
+**读数注意（正样本率逐月下行）**：10 月 8.39% → 11 月 7.07% → 12 月 6.01%，两个月相对降 28%。ROC-AUC 对基准率不敏感，分月 ROC 可直接横比；PR-AUC 随基准率机械下移，**分月 PR 必须与当月正样本率一起读（看相对基准率的提升），不能直接比大小**。另两条：① `if_P6M2` 无一行被判非 0/1，若管道把「表现期未满」也写成 0，这条下行就可能是表现期 artifact 而非真实风险下行（12 月进件 +6M = 2026-06，源表截到 2026-08-31，理论上已熟，暂按真实处理；若 12 月 ROC 明显低于 11 月，先回查这条）。② 被去掉的 333_403 件复申人群正样本率 6.97%，高于留下的 6.44%，即口径 5 的去 uid 摘掉了一个略高风险的子群——训/评基准率差（8.39% vs 6.44%）有一部分是协议本身造成的，不能全记成漂移。
+
+
+| 模型 | 评估合计 ROC | 评估合计 PR | 2025-11 ROC | 2025-12 ROC | 备注 |
+| --- | --- | --- | --- | --- | --- |
+| raw-count（同头，训在 10 月） | 未跑 | 未跑 | 未跑 | 未跑 | `--skip-baseline`（逐人截断扫分片约 66h） |
+| `byo_applied_large` + gbdt | 0.576 | 0.082 | 0.583 | 0.565 | 2026-09-15；10 月头抽 50k（实嵌 49_880）；评 1_149_706 / 正 74_049；缺嵌 3_680 |
+
+**2026-09-15 probe（读盘、未再前向）**：`logs/applied_oot_probe/metrics.json`。10 月分层抽 50_000 拟 GBDT（缺 120 无 token）；评估去 uid 后 1_153_386 中 1_149_706 有向量。合计 ROC **0.576**、PR **0.082**（评正样本率 6.44%）。11 月 ROC 0.583 / PR 0.091（正样本率 7.02%）；12 月 ROC 0.565 / PR 0.072（5.85%）。分月 ROC 差 0.018，12 月略低，先按口径「读数注意」对照表现期，不要和实验五 0.597 / 实验六 0.552 比大小。raw-count 地板未出。OOT UNK（实验九）仍在，数字带着空洞读。
+
+
+<details>
+<summary>⚙️ 严格口径（agent 必读；口径变更同步改这里）</summary>
+
+1. **自变量**：GBDT 头的时间切 + 评估集按人去训头 uid；**不变量**：冻结 `runs/byo_applied_large`（v1，140k，`last.pt` @ 2026-09-09）、v1 tokenizer hash `26e61241…`、`eval_ts` 截断、同一 `gbdt` 头、同一 raw-count 四维地板。
+2. **人群 / OOT**：只用实验七 probe 划分 `byo_applied_probe`（口径 10 第 6 步：`apply_date` 日历日 > 2025-09-30，按件不去重）。预训练 train 划分里的人本来就不在这份 OOT 里。本实验再在 OOT **内部**按月切头、并按 `xy_user_id` 去泄漏。
+3. **有标签**：`apply_id` ∈ `labels_byapplyid_20260831`（946 万件源表；probe 子集已在 `byo_applied_probe/labels/byapplyid.parquet`，列为 `user_id`(=apply_id)、`eval_ts`、全部 `if_*`）。盘点 10/11/12 月件数时，一行标签表 = 一件有标签进件，**不**要求某个 `if_*` 非空或为 1。`if_*` 实列：`if_P2`…`if_P12` 与 `if_P2M2`…`if_P12M2`（共 22 列）。件数见结果表（2026-09-09 用户跑出）。
+4. **时间**：`eval_ts` = 该件 `apply_date`。只取日历月 **`2025-10` / `2025-11` / `2025-12`**（开闭：`eval_ts` 的年-月等于该键）。10 月有标签进件 = 头的训练集；11 月 ∪ 12 月 = 评估来源。OOT 中 2026 年进件本实验不用。
+5. **去 uid**：`train_uids` = 10 月有标签进件的 `xy_user_id`（来自 `byo_applied_tmp/kept_applies.parquet`，或 probe `profiles` 能还原到人的键；**不要**用分片 `user_id`，那是 apply_id）。评估集 = 11/12 月有标签进件且 `xy_user_id ∉ train_uids`。例：人 U 在 10 月有件 A、12 月有件 B → A 可训头，B 必须从评估集删除。同一评估月内同一人多件都留下（OOT 按件）。
+6. **标签**：`y=1` ⟺ `if_P6M2 == 1`；`y=0` ⟺ `if_P6M2 == 0`。例：2025-10 某件 `if_P6M2=1` 是训头正样本。非 0/1（含空）丢掉后再切 10 月 / 11+12 去 uid。写出契约列 `label`。不要改回 `if_P2` 或其它 `if_*`，除非先改本条。
+7. **截断**：`cutoffs_from_labels` + `TruncatingCollator`；右开，看不到 `eval_ts` 当天及之后。禁止 `api.embed`（会把申请后事件吃进向量）。禁止 `pragmatiq probe` / `api.probe`（内部 `train_test_split` 随机 70/30，破坏本协议）。
+8. **tokenize**：先 `pragmatiq tokenize /ldata/share_data/pragmatiq/byo_applied_probe --out /ldata/share_data/pragmatiq/tokenized_byo_applied_probe --tokenizer-dir /ldata/share_data/pragmatiq/tokenized_byo_applied_train/tokenizer`（或 `runs/byo_applied_large/tokenizer`）。必须是 **v1**（`26e61241…`）。禁止用 `tokenized_byo_applied_train_v2` / hash `98429db0…`，`from_pretrained` 会拒载。
+9. **脚本**：`scripts/byo_applied_oot_probe.py`。`--phases probe` **只读**已落盘向量拟合并打分，禁止再走 `byo_time_split_probe._run_probe` 前向。训头默认 5 万抽样（`labels_oot_train_n50000.parquet` + `emb/train_n50000_rank*.npz` 或 `emb/train/`）；评估读 `emb/eval/`。禁止 `pragmatiq probe` / `scripts/byo_time_split_probe.py` 的默认选月。落盘 `logs/applied_oot_probe/`：`months.json`、`split.json`、`metrics.json`、`report.md`、`labels_oot_{train,eval}.parquet`、`scores.parquet`。`--token-budget` 默认 12800（large）。`--phases split` 只写标签表、不占 GPU。
+10. **指标**：正式评估集合计 ROC-AUC / PR-AUC；11、12 月各算一遍（同一套已拟合的头，不重训）。对照 raw-count 同切。主叙述看合计，分月看是否掉地板。
+11. **不做**：不续训、不改 v1 `max_steps`、不 `--resume` v1；不用 v2 分片 probe v1；不把实验五 0.597 / 实验六 0.552 当「谁更大」的主比较（颗粒度、窗口、标签列都不同）；不把 2026 OOT 进件默默并进 11/12 月。
+12. **依赖**：实验七 v1 `last.pt` + probe 目录；tokenize probe 用 v1 tokenizer。v2 预训练与本实验解耦。
+13. **OOT tokenize UNK（2026-09-09，约 70 万–110 万 user 进度）**：`--tokenizer-dir` 复用 train 时，未见 value 走铁律 4 → `[UNK]` + 警告，**不是崩溃**。日志按 `(key,value)` 去重各打一次，所以刷屏的是**不同的未见取值**，不是事件次数。三类已分开：计数键被误判成分类（`kds_*cnt*`、`loanorgcount`）；`archive_title*` / `title` 会出新工单类型；`gift_name` 会出新礼包名。本次 v1 probe **照跑**，不要为消 UNK 去 `--config` 重 fit（hash 对不上 `byo_applied_large`）。根治见实验九；**新 pretrain 必须先做实验九**。
+
+</details>
+
+
+### 实验九：OOT UNK 与字段类型（下次开训前门禁）
+
+实验八用 v1 tokenizer 编 OOT probe 时，日志里大量 `unseen at encode time -> [UNK]`。铁律 4 规定未见值必须落 `[UNK]`、不能 KeyError，所以**这条警告本身不是 bug**。v1 把计数收成类别（新整数 UNK），也把会涨档的文案收成类别（新标题/礼包 UNK）。v2 分片只截超长用户，**没有改 `field_kind`**。
+
+**结论**：下一轮必须按已锁 force 列表重新 fit，并在 **train 内部用 9 月当假 OOT** 按次数看 UNK。过门后用**同一份「8 月末之前」tokenizer** 把 9 月编进语料，不要对 9 月重新 fit。实验八继续带着 v1 空洞读完。
+
+**结果记录**
+
+
+| 问题类 | 日志里见到的键（不完全） | v1 实际编码 | 下次训练方案 |
+| --- | --- | --- | --- |
+| 计数被当成分类 | `kds_appl_cnt_3m/12m/all`、`kds_apprv_cnt_12m`、`loanorgcount` | categorical：新整数 → UNK | **已锁** `force_numeric` |
+| 客服/工单标题 | `archive_title2/3`、`title` | categorical：新类型 → UNK | **已锁** text / BPE（`archive_title1` 不写） |
+| 礼包名 | `gift_name` | categorical：新礼包 → UNK | **已锁** text / BPE |
+| 产品码 | `product_id=123/125` | 新类别码 | **已锁** `force_categorical` |
+
+
+| 门禁 | 状态 | 备注 |
+| --- | --- | --- |
+| 盘点 OOT UNK 键并分三类 | 已见日志样本 | 去重警告 ≠ 次数 |
+| 计数键改为 numeric | 已锁列表 | 须写进下次 fit 的 yaml |
+| `archive_title2/3` / `title` / `gift_name` → BPE | 已锁 | 尚无 `force_text`，开跑前要补 |
+| `product_id` → categorical | 已锁 | `force_categorical` |
+| train 内 9 月假 OOT UNK 普查 | 待做 | fit `as_of < 2025-09-01`，再 encode 2025-09 |
+| 9 月编入同一 tokenizer 后开训 | 待做 | 9 月禁止重新 fit；v1 ckpt / v2 分片都不算过门 |
+
+
+<details>
+<summary>⚙️ 严格口径（agent 必读；口径变更同步改这里）</summary>
+
+1. **自变量**：各 key 的 `field_kind` 以及「9 月假 OOT」上的 UNK 次数；**不变量**：铁律 4；实验八仍用 v1 hash `26e61241…`；probe 仍是 `apply_date > 2025-09-30`，本条假 OOT **不是**实验八的 10–12 月。
+2. **警告语义**：`_warn_unseen` 对每个 `what` 只打一次。日志条数 ≠ 事件次数。9 月普查必须按 **value_id==UNK 的次数**（按 key 汇总），禁止只用去重警告当门禁。
+3. **为何计数会变成分类**：`looks_numeric` 要 distinct > `numeric_min_cardinality`（默认 256）。计数常见取值挤在小整数 → categorical。numeric 分桶越界进两端桶，不会为新整数单独 UNK。
+4. **已锁 force 列表**（event fields 与 profile attributes 同一 key 名）：`force_numeric` = `kds_appl_cnt_3m`、`kds_appl_cnt_12m`、`kds_appl_cnt_all`、`kds_apprv_cnt_12m`、`loanorgcount`；`force_categorical` = `product_id`；`force_text`（BPE）= `gift_name`、`archive_title2`、`archive_title3`、`title`。**不要**写 `archive_title1`，除非用户再锁。同类 `*_cnt*` 仍建议在 fit 前扫一遍 `field_kind`，但门禁只卡上表。
+5. **代码缺口**：`TokenizerConfig` 现有 `force_numeric` / `force_categorical`，**没有 `force_text`**。1–8 月 fit 前必须先补 `force_text` 并写入 yaml（草稿 `configs/data/tokenizer_byo_applied_v3.yaml` 目前只有 5 个计数）。改 force 会换 hash，不能 `--resume` v1/v2，不能复用 `tokenized_byo_applied_train_v2`。
+6. **train 内时间切（假 OOT）**：只动实验七 **train 划分**（`xy_user_id` 不在 probe 集合、按人去重后的进件）。用该件时点（profiles `as_of`，应等于 `apply_date`）：
+   - **fit + 第一趟 tokenize**：`as_of < 2025-09-01`（含 2025-01–08 以及更早的 train 进件，不要理解成「只有 1–8 月、丢掉 2024」）。
+   - **假 OOT**：`2025-09-01 ≤ as_of < 2025-10-01`。用上一趟的 `--tokenizer-dir` **只 encode、不 fit**，出 UNK 次数表。
+   - 过门后再对 9 月目录 `--tokenizer-dir` 同一份 tokenizer 正式写出分片，与 1–8 月分片 **同一 hash** 合成预训练语料。禁止对 9 月或 1–9 月全量重新 `fit()`。
+7. **切目录**：从 `byo_applied_train` 按 `as_of` 滤出两套契约目录（events/profiles 仍按 `user_id=apply_id`），不要改 probe 目录。建议名：`byo_applied_train_to_aug`、`byo_applied_train_sep2025`；分片：`tokenized_byo_applied_train_to_aug`、`tokenized_byo_applied_train_sep2025`。
+8. **9 月门禁怎么读**：锁定的 5 个计数键 UNK 率应接近 0（新整数进桶）。`gift_name` / `archive_title2/3` / `title` 允许整句仍有 UNK，但应明显低于 v1 同类（BPE 能撞子词）；`product_id` 新码允许 UNK。未过门禁止把 9 月分片并进预训练。
+9. **开训门禁**（全过才能 `pretrain`）：① `force_text` 已进代码与 yaml；② 1–8（至 8 月末）fit 后抽查 `field_kind` 与上表一致；③ 9 月假 OOT 次数表过第 8 条；④ 9 月分片 hash 与 to_aug 一致；⑤ 从第 0 步开新 run。
+10. **本次实验八**：继续 `--tokenizer-dir` v1。禁止为消警告对 probe 重 fit。
+11. **不做**：不把 v2 当分片修复；不改 v1 `last.pt`；不对 9 月重新 fit tokenizer；不用去重警告代替次数表；不把 notebook 7 的 200 万 peek 当 fit 语料。
+12. **notebook 7**：改 `inventory_map_keys` 等函数时不应重抽样本。函数定义与 Chapter B 抽样将拆成两格（待做，未拆前先重跑定义格、不要重跑抽样）。
+
+</details>
 
 ## Todo
 
@@ -561,10 +668,17 @@
 - [x] **实验七**：全量脚本 `scripts/byo_applied_prepare.py`（用户在 3.3 跑）
 - [x] **实验七**：`validate` 默认 2M（train+probe）0 error
 - [x] **实验七**：tokenize train（17.6M 序列，4.711B event tok）
-- [ ] **实验七 v2**：`max_tokens_per_user=12800` 已加（`configs/data/tokenizer_byo_applied_v2.yaml`）；待 `tokenize` → `tokenized_byo_applied_train_v2`，再建 `configs/pretrain_byo_large_v2.yaml` 并以 run 名 `byo_applied_large_v2` 从第 0 步重训（口径 21）
-- [ ] **实验七**：`pretrain` large（`configs/pretrain_byo_large.yaml`，140k steps ≈ 2 epoch）—— 首跑 2026-09-06 01:10 挂在 63_600 步，2026-09-07 两次续跑同点复现；死因已由 flight recorder 定位为「rank 6 前向 OOM + 本地重试导致 DDP 集合通信错位」（口径 18）；第四次续跑不再 hang，直接暴露反向 OOM（26_000-token 单人 batch，口径 19），已加 `max_batch_tokens=16000` 长度上限；**第五次（15:31 启动）已跨过雷点、正常训练中**，但代价是最长 band 的大部分被丢、吞吐降到 ~25k tok/s（口径 20，含待定选项）
-- [ ] **实验七**：决定续跑口径 —— A) `--resume auto` 补满 140k（+38.4h，拿满 2 epoch + 完整退火）；B) 把 YAML `max_steps` 改 70000 再 `--resume auto --config …`，用剩 ~6.4k 步把 LR 从 0.654 退到 0（+3.2h，得到 ≈1 epoch 的退火 ckpt）；C) 直接用当前未退火 ckpt 进 probe（最省，但 mid-cosine ckpt 下游通常偏弱）。`max_steps` 在 `_RESUME_OPERATIONAL_KEYS` 里，改它不触发 resume 配置校验；`pretrain` CLI **没有** `--max-steps`，只能改 YAML
-- [ ] **实验七**：tokenize probe（`--tokenizer-dir` 复用 train）→ probe
+- [x] **实验七 v2 tokenize**：`tokenized_byo_applied_train_v2` 完成（hash=`98429db0…`，vocab 7074）；配置 `configs/pretrain_byo_large_v2.yaml`（137k steps）
+- [ ] **实验七 v2**（搁置；解锁改为实验九门禁全过，不是「probe 跑完」）：现有 v2 分片不修 UNK，禁止直接开训
+- [x] **实验七**：`pretrain` large 训满 140_000（2026-09-09 09:51；`last.pt` 7.38 GB；末步 loss 1.230 / mlm_acc 0.989 / `lr_factor=0.100`）。不再 `--resume` v1
+- [x] **实验七**：续跑选项 A/B/C 作废（已训满并退火完）
+- [x] **实验八**：盘点 OOT 2025-10/11/12 有标签件数（10 月 967_364 / 11 月 768_376 / 12 月 718_413；去 uid 后评估 1_153_386 件 / 943_891 人，丢掉 333_403 件）
+- [x] **实验八**：锁定 `label` = `if_P6M2`（0/1）；脚本 `scripts/byo_applied_oot_probe.py`
+- [x] **实验八**：tokenize `byo_applied_probe` → `tokenized_byo_applied_probe`（2026-09-10 完成；manifest hash `26e61241fb20…` 与 v1 run 一致，11_008_422 件 / 98.1 亿 token）。OOT UNK 警告已见，未因此停跑
+- [x] **实验八**：`--phases split` 跑通（train 10 月 967_364 件 / 81_207 正；eval 11+12 去 uid 后 1_153_386 件 / 74_241 正；四步筛各丢 0 行）
+- [ ] **实验九**（新 pretrain 门禁）：补 `force_text`；1–8（`as_of<2025-09-01`）fit + 9 月假 OOT 次数表过门后，用同一 tokenizer 编 9 月再开训
+- [x] **实验八**：10 月 50k 抽头 + 11/12 去 uid 评估（读盘 embedding）；合计 ROC 0.576 / PR 0.082。raw-count 未跑。禁止 `pragmatiq probe` / `api.embed`
+- [x] **实验八补向量**：2026-09-16 8 卡 `fill` 跑完；缺口 1_254_567 中嵌出 1_248_750（`emb/fill_r*_s*.npz` 128 个）；token 缺失 5_817。10–12 月有标签合计已嵌 2_448_336 / 2_454_153
 - [ ] **实验五下一步**：把截断后的用户向量落成变量（`eval_ts` 截断，不要走 `api.embed`），叠到现有特征上看增量 AUC/KS
 - [ ] （实验四待议）profiles `attributes` 有 60+ 个键，profile ≤200 token 会截断——是否要显式裁剪特征清单（改 `drop_attribute_keys`）
 
@@ -578,7 +692,9 @@
 - 驱动 CUDA 12.4 → 不要用 cu130 torch；当前可用 `2.6.0+cu124`；硬件 8×A100-80GB
 - 论文产线 baseline **未公开实现细节**；本仓对比用 raw-count baseline
 - 自有全量（实验四/五，uid）：`/ldata/share_data/pragmatiq/{events,profiles}_0811.parquet`；切片抽样 `scripts/sample_byo_users.py`，全量 train/eval 划分 `scripts/byo_full_prepare.py`
-- 实验七：`apply_date>2025-09-30` 的进件全部进 probe 并冻结这些人；其余人去重后进 train；事件按 `xy_user_id` 挂到留下的 `apply_id` 且 `ts` 早于该件申请时间。先跑 notebook 7 `# Sample preprocess`。
+- 实验七：`apply_date>2025-09-30` 的进件全部进 probe 并冻结这些人；其余人去重后进 train；事件按 `xy_user_id` 挂到留下的 `apply_id` 且 `ts` 早于该件申请时间。v1 `byo_applied_large` 已训满，下游见实验八。
+- 实验八：`label=if_P6M2`；脚本 `scripts/byo_applied_oot_probe.py`。OOT tokenize 的 UNK 警告不停跑。不要 `pragmatiq probe`。
+- 实验九：计数 `force_numeric`；`gift_name` / `archive_title2/3` / `title` → BPE（须补 `force_text`）；`product_id` → categorical。tokenize：`as_of<2025-09-01` fit，9 月假 OOT 看次数，过门后同一 tokenizer 编 9 月。未过门禁禁止开训。
 - 磁盘：`/ldata` 14T（剩 11T）放数据与 tokenized 产物；`/` 985G（剩 742G）只放 `runs/`；机器 128 核 / 2TB RAM
 - 本地看 wandb：`sh logs/sync_wandb.sh <run>`（自动挑 rank0 的 offline-run；8 卡下每 rank 都会 `wandb.init`，只有 rank0 记指标）
 - 更新本计划时：改表格 + 勾 Todo；口径变更只改对应 `<details>`
