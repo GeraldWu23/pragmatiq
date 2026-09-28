@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from pragmatiq.data.collate import VarlenCollator
+from pragmatiq.data.collate import PackedBatch, VarlenCollator
 from pragmatiq.data.synthetic import WorldConfig, generate
 from pragmatiq.data.tokenizer import (
     MASK,
@@ -20,7 +20,15 @@ from pragmatiq.data.tokenizer import (
 from pragmatiq.models import MLMHead, ModelConfig, PragmaModel, inject_lora, merge_lora
 from pragmatiq.models.embeddings import TimeRoPE
 from pragmatiq.models.pragmatiq import assemble_segments
-from pragmatiq.training.masking import T_EVENT, T_KEY, T_NONE, T_TOKEN, MaskingStrategy
+from pragmatiq.training.masking import (
+    T_EVENT,
+    T_KEY,
+    T_NONE,
+    T_TOKEN,
+    MaskingStrategy,
+    ProfileMaskingStrategy,
+    get,
+)
 
 
 @pytest.fixture(scope="module")
@@ -159,6 +167,91 @@ class TestMasking:
         b = masker(batch, torch.Generator().manual_seed(7))
         assert torch.equal(a.input_value_ids, b.input_value_ids)
         assert torch.equal(a.labels, b.labels)
+
+
+def _profile_batch() -> PackedBatch:
+    """Two users. Profile key 10 is the whitelist field; 11 and 12 are not."""
+    z = torch.zeros
+    return PackedBatch(
+        key_ids=torch.tensor([1, 2, 3]),
+        value_ids=torch.tensor([4, 5, 6]),
+        positions=z(3, dtype=torch.long),
+        cu_seqlens_event=torch.tensor([0, 2, 3], dtype=torch.int32),
+        event_of_token=torch.tensor([0, 0, 1]),
+        event_ts=z(2, dtype=torch.long),
+        event_time_log=z(2),
+        event_hour=z(2, dtype=torch.long),
+        event_dow=z(2, dtype=torch.long),
+        event_dom=z(2, dtype=torch.long),
+        event_source=z(2, dtype=torch.long),
+        cu_seqlens_history=torch.tensor([0, 1, 2], dtype=torch.int32),
+        user_of_event=torch.tensor([0, 1]),
+        prof_key_ids=torch.tensor([10, 10, 11, 10, 12]),
+        prof_value_ids=torch.tensor([100, 101, 102, 200, 201]),
+        prof_positions=z(5, dtype=torch.long),
+        prof_time_log=z(4),
+        cu_seqlens_profile_item=torch.tensor([0, 2, 3, 4, 5], dtype=torch.int32),
+        cu_seqlens_profile=torch.tensor([0, 2, 4], dtype=torch.int32),
+        item_of_prof_token=torch.tensor([0, 0, 1, 2, 3]),
+        user_of_prof_item=torch.tensor([0, 0, 1, 1]),
+        user_ids=["a", "b"],
+        n_events_per_user=torch.tensor([1, 1]),
+    )
+
+
+class TestProfileMasking:
+    def test_get_returns_strategies(self) -> None:
+        assert isinstance(get("pragma"), MaskingStrategy)
+        assert type(get("pragma")) is MaskingStrategy
+        assert isinstance(get("profile", profile_mask_keys=[10]), ProfileMaskingStrategy)
+        with pytest.raises(KeyError, match="profile"):
+            get("not-a-masker")
+
+    def test_empty_whitelist_matches_event_mask(self) -> None:
+        batch = _profile_batch()
+        base = MaskingStrategy()(batch, torch.Generator().manual_seed(0))
+        prof = get("profile")(batch, torch.Generator().manual_seed(0))
+        assert torch.equal(prof.input_value_ids, base.input_value_ids)
+        assert torch.equal(prof.labels, base.labels)
+        assert torch.equal(prof.input_prof_value_ids, batch.prof_value_ids)
+        assert prof.prof_selected_idx.numel() == 0
+        assert torch.equal(batch.prof_key_ids, torch.tensor([10, 10, 11, 10, 12]))
+
+    def test_whitelist_masks_values_keeps_keys(self) -> None:
+        batch = _profile_batch()
+        keys_before = batch.prof_key_ids.clone()
+        masker = get(
+            "profile",
+            p_token=0.0, p_event=0.0, p_key=0.0, p_unk=0.0,
+            p_profile_key=1.0, p_profile_token=0.0,
+            profile_mask_keys=["score"],
+            key_vocab={"score": 10},
+        )
+        masked = masker(batch, torch.Generator().manual_seed(1))
+        changed = masked.input_prof_value_ids != batch.prof_value_ids
+        assert torch.equal(changed, torch.tensor([True, True, False, True, False]))
+        assert torch.equal(masked.input_prof_value_ids[changed], torch.full((3,), MASK))
+        assert torch.equal(masked.prof_labels[changed], batch.prof_value_ids[changed])
+        assert int(masked.prof_labels[~changed].eq(-100).sum()) == 2
+        assert torch.equal(batch.prof_key_ids, keys_before)
+        assert torch.equal(masked.input_value_ids, batch.value_ids)
+
+    def test_unk_excluded_and_other_keys_kept(self) -> None:
+        batch = _profile_batch()
+        masker = ProfileMaskingStrategy(
+            p_token=0.0, p_event=0.0, p_key=0.0, p_unk=1.0,
+            p_profile_key=1.0, profile_mask_keys=[10],
+        )
+        masked = masker(batch, torch.Generator().manual_seed(2))
+        whitelisted = torch.tensor([True, True, False, True, False])
+        assert torch.equal(masked.input_prof_value_ids[whitelisted], torch.full((3,), UNK))
+        assert torch.equal(masked.prof_labels, torch.full((5,), -100))
+        assert masked.prof_selected_idx.numel() == 0
+        assert torch.equal(masked.input_prof_value_ids[~whitelisted], batch.prof_value_ids[~whitelisted])
+
+    def test_unknown_key_name_raises(self) -> None:
+        with pytest.raises(KeyError, match="missing"):
+            ProfileMaskingStrategy(profile_mask_keys=["missing"], key_vocab={"score": 10})
 
 
 # ---------------------------------------------------------------- TimeRoPE
