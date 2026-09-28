@@ -20,6 +20,7 @@ from pragmatiq.data.tokenizer import (
     PercentileBinner,
     PragmaTokenizer,
     TokenizerConfig,
+    forced_kind,
     iter_user_records,
     time_encode,
     truncate_record,
@@ -442,3 +443,45 @@ class TestForceText:
         assert pieces == full_ids[: len(pieces)]
         assert long_value.startswith(decoded)
         assert len(decoded) >= 12
+
+    def test_numeric_pattern_forces_unseen_key(self, tmp_path: Path) -> None:
+        long_value = "优享会员-循环授信后要款-挽留弹窗"
+        _write_force_text_data(tmp_path, long_value)
+        # BH_FUTURE is not an exact name. Low distinct integers would be categorical.
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        ev = pq.read_table(tmp_path / "events.parquet")
+        fields = ev.column("fields").to_pylist()
+        fields = [list(row) + [("BH_FUTURE", "3")] for row in fields]
+        ev = ev.set_column(
+            ev.schema.get_field_index("fields"),
+            "fields",
+            pa.array(fields, type=pa.map_(pa.string(), pa.string())),
+        )
+        pq.write_table(ev, tmp_path / "events.parquet")
+        tok = PragmaTokenizer(
+            TokenizerConfig(
+                target_vocab=2000,
+                n_buckets=8,
+                categorical_threshold=1000,
+                force_numeric=("BH_FUTURE",),
+                max_event_tokens=None,
+                seed=0,
+            )
+        ).fit(tmp_path)
+        assert tok.field_kind["BH_FUTURE"] == "numeric"
+
+
+def test_forced_kind_priority() -> None:
+    cfg = TokenizerConfig(
+        force_text=("title",),
+        force_numeric=("BH_A001", "kds_appl_cnt_3m"),
+        force_categorical=("product_id",),
+    )
+    assert forced_kind("title", cfg, can_bin=True) == "text"
+    assert forced_kind("BH_A001", cfg, can_bin=True) == "numeric"
+    assert forced_kind("BH_A001", cfg, can_bin=False) is None
+    assert forced_kind("kds_appl_cnt_3m", cfg, can_bin=True) == "numeric"
+    assert forced_kind("product_id", cfg, can_bin=True) == "categorical"
+    assert forced_kind("scene", cfg, can_bin=False) is None

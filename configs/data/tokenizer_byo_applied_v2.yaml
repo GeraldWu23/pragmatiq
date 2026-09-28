@@ -1,0 +1,31 @@
+# Experiment 7 v2: identical to configs/data/tokenizer.yaml (the config that
+# built tokenized_byo_applied_train, verified against the tokenizer.json saved
+# in runs/byo_applied_large/tokenizer/) plus one addition: max_tokens_per_user.
+#
+# Why v2 exists: max_events_per_user caps *events*, not tokens, so it cannot
+# keep a record inside a training batch — one user reached 28_556 tokens and
+# OOM'd a rank 63.6k steps into the large pretrain. max_tokens_per_user is set
+# to the training token_budget (12800), which makes "no user exceeds a batch on
+# their own" a property of the data rather than something the trainer has to
+# police at runtime. Raising token_budget later stays safe (the cap only has to
+# be <= the budget), so this does not need re-tokenizing again.
+#
+# The cap changes TokenizerConfig, which is hashed into tokenizer_hash, so these
+# shards are a new dataset: pretrain from step 0 under a new run name.
+
+n_buckets: 64            # GUESS: percentile buckets per numeric key (+ zero bucket)
+categorical_threshold: 1000   # max distinct values for one-token-per-value fields
+target_vocab: 28000      # GUESS: total vocab size; BPE fills the remainder
+bpe_min_frequency: 2
+lowercase_text: false    # statement strings stay uppercase
+max_numeric_sample: 100000   # reservoir size per key for percentile fitting
+calendar_tz: UTC         # IANA zone for the hour/day-of-week/day-of-month features
+# Pre-training sequence caps; null disables.
+max_event_tokens: 24       # tokens kept per event
+max_profile_tokens: 200    # tokens kept for the profile state
+max_events_per_user: 6500  # keep the most recent N events per user
+max_tokens_per_user: 12800 # hard cap: events + profile + [USR], oldest dropped first
+text_value_mode: bpe       # "bpe" | "embed"
+text_encoder: hash         # registered frozen encoder: "hash" (CI) | "nemotron" (prod)
+text_encoder_dim: 64       # the encoder's output width (MSE reconstruction target dim)
+seed: 0

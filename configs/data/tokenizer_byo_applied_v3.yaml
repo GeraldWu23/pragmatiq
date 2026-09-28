@@ -1,0 +1,132 @@
+# Experiment 9 / next BYO applied fit.
+# Exact key names from the 2026-09-28 sample census. No patterns.
+# Text: BPE the full string, then keep whole pieces until 12 characters.
+# Event fields are ordered shortest-string first. source stays first.
+#
+# force_* changes TokenizerConfig (hashed). Re-fit from scratch:
+#   pragmatiq tokenize <data> --out <new_shards> --config configs/data/tokenizer_byo_applied_v3.yaml
+# Do not --tokenizer-dir v1/v2. Do not --resume a v1/v2 run.
+
+n_buckets: 64
+categorical_threshold: 1000
+target_vocab: 28000
+bpe_min_frequency: 2
+lowercase_text: false
+max_numeric_sample: 100000
+calendar_tz: UTC
+max_event_tokens: 24
+max_profile_tokens: 200
+max_events_per_user: 6500
+max_tokens_per_user: 12800
+text_value_mode: bpe
+text_encoder: hash
+text_encoder_dim: 64
+text_max_chars: 12
+order_event_fields_by_length: true
+seed: 0
+
+force_text:
+  - action_type
+  - business_type
+  - title
+  - title1
+  - title2
+  - title3
+  - gift_name
+  - order_status
+  - expire_time
+  - archive_title1
+  - archive_title2
+  - archive_title3
+  - os_type
+force_numeric:
+  - term
+  - remain_periods
+  - amount
+  - kds_appl_cnt_12m
+  - kds_appl_cnt_3m
+  - kds_appl_cnt_all
+  - kds_apprv_cnt_12m
+  - kds_apprv_cnt_all
+  - kds_dlq_1d_cnt_all
+  - kds_dlq_1d_loan_cnt_all
+  - kds_dlq_loan_cnt_amt_max_all
+  - kds_dlq_loan_cnt_amt_tot_all
+  - kds_appl_amt_max_12m
+  - kds_appl_amt_max_3m
+  - kds_appl_amt_max_all
+  - kds_appl_amt_mean_12m
+  - kds_appl_amt_mean_3m
+  - kds_appl_amt_sum_12m
+  - kds_appl_amt_sum_3m
+  - kds_appl_amt_sum_all
+  - kds_apprv_amt_mean_3m
+  - kds_apprv_amt_rt_mean_12m
+  - kds_apprv_amt_rt_mean_3m
+  - kds_apprv_amt_sum_12m
+  - kds_apprv_amt_sum_all
+  - dgr_1st_drgc
+  - dgr_2nd_drgc
+  - dgr_dr_1st_drgc
+  - dgr_dr_2nd_drgc
+  - indgr_1st_drgc
+  - indgr_2nd_drgc
+  - indgr_dr_1st_drgc
+  - indgr_dr_2nd_drgc
+  - n_bk_1st_drgc
+  - n_bk_2nd_drgc
+  - n_bk_dr_1st_drgc
+  - n_bk_dr_2nd_drgc
+  - BH_A001
+  - BH_A002
+  - BH_A165
+  - BH_A166
+  - BH_A168
+  - BH_A173
+  - BH_A177
+  - BH_A192
+  - BH_A193
+  - BH_A216
+  - BH_A278
+  - BH_B001
+  - BH_B212
+  - BH_B262
+  - BH_B263
+  - BH_B268
+  - BH_B275
+  - BH_B291
+  - BH_C001
+  - BH_C002
+  - BH_C003
+  - BH_C072
+  - BH_D001
+  - BH_E001
+  - BH_E002
+  - BH_E003
+  - BH_F001
+  - BH_F002
+  - BH_F003
+  - BH_G001
+  - BH_G002
+  - BH_G004
+  - BH_G011
+  - BH_H001
+  - BH_H002
+  - loanorgcount
+  - outstandcount
+  - overduecount
+  - overduemorecount
+  - UPPC091
+  - UPPC094
+  - UPPC100
+  - UPPC108
+  - UPPC133
+  - UPPC141
+  - UPPC145
+  - UPPC178
+  - UPPC188
+  - UPPC192
+  - UPPB008
+  - UPPB011
+  - kds_dlq_max_days_12m
+  - kds_dlq_max_days_all

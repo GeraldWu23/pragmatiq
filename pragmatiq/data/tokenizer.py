@@ -72,10 +72,8 @@ class TokenizerConfig:
     # binned) only above this distinct-value count; below it, low-cardinality
     # codes (MCC, version strings) stay categorical. None ⇒ 4 × n_buckets.
     numeric_min_cardinality: int | None = None
-    # Per-key overrides for the field-kind heuristic (rule 8). Empty ⇒ the
-    # heuristic decides. Priority at fit: force_text, then force_categorical,
-    # then force_numeric. force_text sends a low-cardinality string (gift name,
-    # ticket title) to BPE instead of one token per seen literal.
+    # Per-key overrides. Empty ⇒ the heuristic decides. Exact key names only.
+    # Priority at fit: force_text, then force_categorical, then force_numeric.
     force_categorical: tuple[str, ...] = ()
     force_numeric: tuple[str, ...] = ()
     force_text: tuple[str, ...] = ()
@@ -439,13 +437,14 @@ class PragmaTokenizer:
             sample = acc.numeric_sample.get(k, [])
             can_bin = len(sample) > 0
             looks_numeric = ratio >= 0.995 and n_tot >= 32 and high_card
-            if k in self.config.force_text:
+            forced = forced_kind(k, self.config, can_bin=can_bin)
+            if forced == "text":
                 self.field_kind[k] = "text"
                 text_keys.append(k)
                 continue
-            if k in self.config.force_categorical:
+            if forced == "categorical":
                 looks_numeric = False
-            elif k in self.config.force_numeric and can_bin:
+            elif forced == "numeric":
                 looks_numeric = True
             if looks_numeric and can_bin:
                 self.field_kind[k] = "numeric"
@@ -864,6 +863,22 @@ class PragmaTokenizer:
         if stored and stored != tok.content_hash:
             raise ValueError("tokenizer content hash mismatch: files were modified")
         return tok
+
+
+def forced_kind(key: str, config: TokenizerConfig, *, can_bin: bool) -> str | None:
+    """Kind imposed by the yaml ``force_*`` lists, or None to keep the heuristic.
+
+    ``force_text`` wins, then ``force_categorical``, then ``force_numeric``.
+    Numeric is imposed only when ``can_bin`` is true (at least one finite
+    float was seen). Entries are exact key names.
+    """
+    if key in config.force_text:
+        return "text"
+    if key in config.force_categorical:
+        return "categorical"
+    if can_bin and key in config.force_numeric:
+        return "numeric"
+    return None
 
 
 def _try_float(v: str) -> float:
