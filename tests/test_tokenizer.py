@@ -353,3 +353,92 @@ class TestEmbedTextMode:
         assert tr.is_text.shape == (tr.n_tokens,)
         assert len(tr.text_values) == n_text  # compact invariant survives truncation
         assert tr.text_values == out.text_values[:n_text]  # kept strings are a prefix
+
+
+def _write_force_text_data(path: Path, long_value: str) -> None:
+    """One user, gift_name repeated enough to fit, plus one long value first."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from pragmatiq.data.schema import EVENTS_SCHEMA, PROFILES_SCHEMA
+
+    gifts = ["优享会员甲", "优享会员乙", "优享会员丙"]
+    fields = [[("gift_name", long_value), ("status", "ok")]]
+    fields += [[("gift_name", gifts[i % 3]), ("status", "ok")] for i in range(30)]
+    n = len(fields)
+    pq.write_table(
+        pa.table(
+            {
+                "user_id": pa.array(["u1"] * n, type=pa.string()),
+                "ts": pa.array(list(range(n)), type=pa.timestamp("us")),
+                "source": pa.array(["trading"] * n, type=pa.string()),
+                "fields": pa.array(fields, type=pa.map_(pa.string(), pa.string())),
+            },
+            schema=EVENTS_SCHEMA,
+        ),
+        path / "events.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "user_id": pa.array(["u1"], type=pa.string()),
+                "as_of": pa.array([0], type=pa.timestamp("us")),
+                "attributes": pa.array(
+                    [[("city", "sz")]], type=pa.map_(pa.string(), pa.string())
+                ),
+                "lifelong": pa.array(
+                    [[]],
+                    type=pa.list_(
+                        pa.struct([pa.field("key", pa.string()), pa.field("ts", pa.timestamp("us"))])
+                    ),
+                ),
+            },
+            schema=PROFILES_SCHEMA,
+        ),
+        path / "profiles.parquet",
+    )
+
+
+class TestForceText:
+    def test_low_cardinality_string_becomes_text_and_is_clipped(self, tmp_path: Path) -> None:
+        long_value = "优享会员-循环授信后要款-挽留弹窗"
+        assert len(long_value) > 12
+        _write_force_text_data(tmp_path, long_value)
+        tok = PragmaTokenizer(
+            TokenizerConfig(
+                target_vocab=2000,
+                n_buckets=8,
+                categorical_threshold=1000,
+                force_text=("gift_name",),
+                text_max_chars=12,
+                order_event_fields_by_length=True,
+                max_event_tokens=None,
+                seed=0,
+            )
+        ).fit(tmp_path)
+        assert tok.field_kind["gift_name"] == "text"
+        assert "gift_name" not in tok.cat_vocab
+        assert tok.field_kind["status"] == "categorical"
+
+        rec = next(iter_user_records(tmp_path))
+        out = tok.encode(rec)
+        inv = {v: k for k, v in tok.key_vocab.items()}
+        seen: list[str] = []
+        for kid in out.key_ids[: int(out.event_offsets[1])]:
+            key = inv[int(kid)]
+            if not seen or seen[-1] != key:
+                seen.append(key)
+        assert seen[0] == "source"
+        assert seen[1] == "status"  # 2 chars, before the long gift name
+        assert seen[2] == "gift_name"
+        gift_kid = tok.key_vocab["gift_name"]
+        pieces = [
+            int(out.value_ids[i]) - tok.bpe_offset
+            for i in range(int(out.event_offsets[0]), int(out.event_offsets[1]))
+            if int(out.key_ids[i]) == gift_kid
+        ]
+        full_ids = tok.bpe.encode(long_value).ids
+        decoded = tok.bpe.decode(pieces)
+        assert pieces == full_ids[: len(pieces)]
+        assert long_value.startswith(decoded)
+        assert len(decoded) >= 12

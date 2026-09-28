@@ -72,11 +72,22 @@ class TokenizerConfig:
     # binned) only above this distinct-value count; below it, low-cardinality
     # codes (MCC, version strings) stay categorical. None ⇒ 4 × n_buckets.
     numeric_min_cardinality: int | None = None
-    # Per-key overrides for the field-kind heuristic (rule 8): force keys
-    # categorical (e.g. an MCC/ZIP/BIN code that parses as a number) or numeric
-    # (a magnitude with few distinct values). Empty ⇒ the heuristic decides.
+    # Per-key overrides for the field-kind heuristic (rule 8). Empty ⇒ the
+    # heuristic decides. Priority at fit: force_text, then force_categorical,
+    # then force_numeric. force_text sends a low-cardinality string (gift name,
+    # ticket title) to BPE instead of one token per seen literal.
     force_categorical: tuple[str, ...] = ()
     force_numeric: tuple[str, ...] = ()
+    force_text: tuple[str, ...] = ()
+    # After BPE, keep a prefix of whole pieces until the decoded text reaches
+    # this many characters. The piece that crosses the limit is kept intact, so
+    # a merged phrase is never split. None disables. The Nemotron raw string
+    # (no pieces) is still cut to this many characters. Sort uses the full string.
+    text_max_chars: int | None = None
+    # Within each event, emit fields shortest-string first (tie-break by key
+    # name) so max_event_tokens drops the tail of a long value instead of a
+    # later short field. source stays first. False keeps map insertion order.
+    order_event_fields_by_length: bool = False
     seed: int = 0
     # Numeric value encoder, resolved from the registry by name (rule 8) so a
     # config can swap in a custom @register_value_encoder without forking.
@@ -318,7 +329,12 @@ class PragmaTokenizer:
     # also the honest hash: at None it does not change a single emitted token.
     # Once set, the field is in the state and does change the hash, which is
     # what makes a capped re-tokenize a genuinely new dataset.
-    _OMIT_FROM_STATE_IF_NONE = ("max_tokens_per_user",)
+    _OMIT_FROM_STATE_IF_NONE = ("max_tokens_per_user", "text_max_chars")
+    # Disabled defaults added after existing tokenizers were saved. Writing them
+    # into _state() would change content_hash and make load() reject untouched
+    # files. A non-default value is stored and does change the hash.
+    _OMIT_FROM_STATE_IF_FALSE = ("order_event_fields_by_length",)
+    _OMIT_FROM_STATE_IF_EMPTY = ("force_text",)
 
     def __init__(self, config: TokenizerConfig | None = None) -> None:
         self.config = config or TokenizerConfig()
@@ -419,10 +435,14 @@ class PragmaTokenizer:
             # CAVEAT: this distinct-count gate is a GUESS — a high-cardinality
             # numeric *code* (real ISO-18245 MCC, ZIP, BIN with >numeric_min_card
             # distinct values) would be misrouted to the binner; use
-            # force_categorical / force_numeric to override per key.
+            # force_text / force_categorical / force_numeric override per key.
             sample = acc.numeric_sample.get(k, [])
             can_bin = len(sample) > 0
             looks_numeric = ratio >= 0.995 and n_tot >= 32 and high_card
+            if k in self.config.force_text:
+                self.field_kind[k] = "text"
+                text_keys.append(k)
+                continue
             if k in self.config.force_categorical:
                 looks_numeric = False
             elif k in self.config.force_numeric and can_bin:
@@ -512,7 +532,7 @@ class PragmaTokenizer:
         for _ts, source, fields in events:
             start = len(k_l)
             self._encode_field("source", source, k_l, v_l, p_l, it_l, tx_l)
-            for fk, fv in fields.items():
+            for fk, fv in self._event_field_items(fields):
                 self._encode_field(fk, fv, k_l, v_l, p_l, it_l, tx_l)
             if cap_tok is not None and len(k_l) - start > cap_tok:
                 if it_l is not None and tx_l is not None:
@@ -627,6 +647,38 @@ class PragmaTokenizer:
             text_values=tx_l if tx_l is not None else [],
         )
 
+    def _clip_text(self, value: str) -> str:
+        """Character cut for the Nemotron raw string, which has no BPE pieces."""
+        cap = self.config.text_max_chars
+        if cap is None:
+            return value
+        return value[:cap]
+
+    def _prefix_bpe_ids(self, text: str, ids: list[int]) -> list[int]:
+        """Drop tail pieces after BPE. Never splits a piece.
+
+        Stops at the first prefix whose decode is a clean prefix of ``text``
+        and at least ``text_max_chars`` long. A merged phrase that crosses the
+        character limit is kept whole.
+        """
+        cap = self.config.text_max_chars
+        if cap is None or self.bpe is None or len(ids) <= 1:
+            return ids
+        kept: list[int] = []
+        for pid in ids:
+            kept.append(pid)
+            decoded = self.bpe.decode(kept)
+            if text.startswith(decoded) and len(decoded) >= cap:
+                return kept
+        return ids
+
+    def _event_field_items(self, fields: dict[str, str]) -> list[tuple[str, str]]:
+        """Field order for one event. Length sort uses the pre-clip string."""
+        items = [(str(k), "" if v is None else str(v)) for k, v in fields.items()]
+        if self.config.order_event_fields_by_length:
+            items.sort(key=lambda kv: (len(kv[1]), kv[0]))
+        return items
+
     def _encode_field(self, key: str, value: str,
                       k_l: list[int], v_l: list[int], p_l: list[int],
                       is_text_l: list[int] | None = None,
@@ -643,6 +695,7 @@ class PragmaTokenizer:
         if (is_text_l is not None and text_l is not None and kid is not None
                 and self.field_kind.get(key) == "text"
                 and self.config.text_value_mode == "embed"):
+            value = self._clip_text(value)
             k_l.append(kid)
             v_l.append(UNK)
             p_l.append(0)
@@ -677,9 +730,10 @@ class PragmaTokenizer:
                 k_l.append(kid)
                 v_l.append(vid)
                 p_l.append(0)
-            else:  # text → BPE pieces
+            else:  # text → BPE pieces, then drop tail pieces
                 text = value.lower() if self.config.lowercase_text else value
                 ids = self.bpe.encode(text).ids if self.bpe is not None else []
+                ids = self._prefix_bpe_ids(text, ids)
                 if not ids:
                     # empty/untokenizable text value, or no BPE fitted → [UNK] + warn
                     self._warn_unseen(f"text:{key}={value[:40]!r}")
@@ -745,11 +799,15 @@ class PragmaTokenizer:
 
     # ------------------------------------------------------------------ save / load / hash
     def _state(self) -> dict[str, Any]:
-        cfg = {
-            k: v
-            for k, v in self.config.__dict__.items()
-            if not (k in self._OMIT_FROM_STATE_IF_NONE and v is None)
-        }
+        cfg = {}
+        for k, v in self.config.__dict__.items():
+            if k in self._OMIT_FROM_STATE_IF_NONE and v is None:
+                continue
+            if k in self._OMIT_FROM_STATE_IF_FALSE and not v:
+                continue
+            if k in self._OMIT_FROM_STATE_IF_EMPTY and not v:
+                continue
+            cfg[k] = v
         return {
             "format_version": self.FORMAT_VERSION,
             "config": cfg,
