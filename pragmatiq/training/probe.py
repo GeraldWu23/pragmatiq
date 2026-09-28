@@ -52,24 +52,21 @@ def cpu_thread_cap(n: int | None = None) -> Iterator[None]:
 
 
 @torch.no_grad()
-def embed_users(
+def iter_embed_users(
     model: PragmaModel,
     dataset: ShardDataset,
     token_budget: int = 16_384,
     device: str | torch.device = "cpu",
     user_ids: list[str] | None = None,
     cutoffs: dict[str, int] | None = None,
-) -> dict[str, np.ndarray]:
-    """Compute ``z_h[USR]`` embeddings for users; returns ``{user_id: vector}``.
+) -> Iterator[tuple[list[str], np.ndarray]]:
+    """Yield ``(user_ids, z)`` one packed batch at a time (``z`` is float32 ``[n, d]``).
 
     ``cutoffs`` (user_id -> µs) truncates each user's history at their label
     eval point before encoding, so task embeddings never see the outcome
     window (the no-hindcasting rule).
     """
     model = model.to(device).eval()
-    # Restrict the forward pass to the requested users (by their position in the
-    # index) so only that cohort is encoded; None embeds everyone. Users not in
-    # the index are simply absent from the result.
     subset: list[int] | None = None
     if user_ids is not None:
         pos = {u: i for i, u in enumerate(dataset.index.order)}
@@ -84,22 +81,36 @@ def embed_users(
         batch = collator(dataset.get_many(chunk)).to(device)
         return model.embed_users(batch).float().cpu().numpy()
 
-    out: dict[str, np.ndarray] = {}
     with cpu_thread_cap():
         for batch_idx in progress(sampler, total=len(sampler), desc="embed", unit="batch"):
             uids = [order[i] for i in batch_idx]
 
             def _embed_at(budget: int, uids: list[str] = uids) -> np.ndarray:
-                # On CUDA OOM run_with_oom_retry halves `budget`; smaller budget → more
-                # sub-batches of this batch's users, so a heavy history still fits.
                 n_groups = max(1, (token_budget + budget - 1) // budget)
                 size = max(1, (len(uids) + n_groups - 1) // n_groups)
                 parts = [_embed_chunk(uids[s:s + size]) for s in range(0, len(uids), size)]
                 return np.concatenate(parts, axis=0)
 
             z, _ = run_with_oom_retry(_embed_at, token_budget)
-            for i, uid in enumerate(uids):
-                out[uid] = z[i]
+            yield uids, z
+
+
+def embed_users(
+    model: PragmaModel,
+    dataset: ShardDataset,
+    token_budget: int = 16_384,
+    device: str | torch.device = "cpu",
+    user_ids: list[str] | None = None,
+    cutoffs: dict[str, int] | None = None,
+) -> dict[str, np.ndarray]:
+    """Compute ``z_h[USR]`` embeddings for users; returns ``{user_id: vector}``."""
+    out: dict[str, np.ndarray] = {}
+    for uids, z in iter_embed_users(
+        model, dataset, token_budget=token_budget, device=device,
+        user_ids=user_ids, cutoffs=cutoffs,
+    ):
+        for i, uid in enumerate(uids):
+            out[uid] = z[i]
     return out
 
 
