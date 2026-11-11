@@ -21,8 +21,11 @@ Phases (``--phases`` runs a subset):
             eval. Does **not** re-embed; refuses if the packs are missing.
 
 Oct train is stratified to ``--train-sample-n`` (default 50_000) before
-embed; eval is never sampled. Embeddings flush every ``--embed-shard-size``
-users into ``logs/applied_oot_probe/emb/<split>/`` as ``rXX_sYYYYY.npz``
+embed; eval is never sampled. ``--train-months`` / ``--eval-months`` override
+the month cut (default remains 2025-10 vs 2025-11,2025-12). Person leak
+uses every ``xy_user_id`` in the train months, including rows the sample
+did not embed. Embeddings flush every ``--embed-shard-size`` users into
+``logs/applied_oot_probe/emb/<split>/`` as ``rXX_sYYYYY.npz``
 (``apply_id`` + float32 ``z``). Kill any in-flight embed before re-running.
 """
 
@@ -53,7 +56,7 @@ from byo_time_split_probe import (  # noqa: E402
     write_label_table,
 )
 
-ALL_PHASES = ("split", "embed", "fill", "probe")
+ALL_PHASES = ("split", "eval-labels", "embed", "fill", "probe")
 FILL_SHARD_PREFIX = "fill_"
 EMBED_SPLITS = ("train", "eval")
 TRAIN_SAMPLE_N = 50_000
@@ -69,11 +72,23 @@ def _log(msg: str) -> None:
     print(msg, flush=True)
 
 
+def parse_months(text: str) -> tuple[str, ...]:
+    """Split a comma-separated ``YYYY-MM`` list. Empty pieces are dropped."""
+    months = tuple(part.strip() for part in text.split(",") if part.strip())
+    if not months:
+        raise SystemExit(f"month list is empty: {text!r}")
+    for month in months:
+        if len(month) != 7 or month[4] != "-" or not (month[:4].isdigit() and month[5:].isdigit()):
+            raise SystemExit(f"month must be YYYY-MM, got {month!r}")
+    return months
+
+
 def load_oot_labeled(
     labels_path: Path,
     kept_path: Path,
     *,
     label_col: str,
+    focus_months: tuple[str, ...] = FOCUS_MONTHS,
 ) -> pd.DataFrame:
     """OOT labeled applies with ``label`` = ``label_col`` (0/1) and ``xy_user_id``."""
     lab = pq.read_table(labels_path).to_pandas()
@@ -92,8 +107,8 @@ def load_oot_labeled(
     _log(f"dropna user_id/eval_ts: {n0:,} -> {n1:,} ({(n0 - n1) / max(n0, 1) * 100:.2f}%)")
 
     n2 = len(lab)
-    lab = lab[lab["month"].isin(FOCUS_MONTHS)].copy()
-    _log(f"keep {list(FOCUS_MONTHS)}: {n2:,} -> {len(lab):,} ({len(lab) / max(n2, 1) * 100:.2f}%)")
+    lab = lab[lab["month"].isin(focus_months)].copy()
+    _log(f"keep {list(focus_months)}: {n2:,} -> {len(lab):,} ({len(lab) / max(n2, 1) * 100:.2f}%)")
 
     n3 = len(lab)
     ok = lab["label"].isin((0, 1))
@@ -120,18 +135,80 @@ def load_oot_labeled(
     return out[["user_id", "label", "eval_ts", "month", "xy_user_id"]]
 
 
-def apply_oot_split(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Oct = train; Nov+Dec minus Oct train ``xy_user_id`` = eval."""
-    train = df.loc[df["month"] == TRAIN_MONTH].copy()
+def apply_oot_split(
+    df: pd.DataFrame,
+    train_months: tuple[str, ...] = (TRAIN_MONTH,),
+    eval_months: tuple[str, ...] = EVAL_MONTHS,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Train months stay; eval months drop every train-month ``xy_user_id``.
+
+    The default is October versus November+December. Callers that pass a
+    wider train window still exclude the whole window, not the GBDT sample.
+    """
+    train_months = tuple(train_months)
+    eval_months = tuple(eval_months)
+    overlap = set(train_months) & set(eval_months)
+    if overlap:
+        raise ValueError(f"train and eval months overlap: {sorted(overlap)}")
+    train = df.loc[df["month"].isin(train_months)].copy()
     train_uids = set(train["xy_user_id"].astype(str))
-    ev = df.loc[df["month"].isin(EVAL_MONTHS)].copy()
+    ev = df.loc[df["month"].isin(eval_months)].copy()
     n_src = len(ev)
     test = ev.loc[~ev["xy_user_id"].astype(str).isin(train_uids)].copy()
     _log(
-        f"drop oct train uid from 11+12: {n_src:,} -> {len(test):,} "
-        f"({(n_src - len(test)) / max(n_src, 1) * 100:.2f}%)"
+        f"drop train uid {list(train_months)} from {list(eval_months)}: "
+        f"{n_src:,} -> {len(test):,} ({(n_src - len(test)) / max(n_src, 1) * 100:.2f}%)"
     )
     return train, test
+
+
+def select_eval_labels(
+    eval_labels: pd.DataFrame,
+    train_user_ids: pd.Series,
+    kept: pd.DataFrame,
+    eval_months: tuple[str, ...],
+    label_col: str = LABEL_COL,
+) -> pd.DataFrame:
+    """Eval applies in ``eval_months`` whose person is absent from the train table.
+
+    ``eval_labels`` is the raw label file (``apply_id``, ``apply_date``,
+    ``xy_user_id``, ``label_col``). ``kept`` maps train ``user_id`` (an
+    ``apply_id``) onto ``xy_user_id``. The returned frame is the probe
+    contract ``user_id, label, eval_ts`` and does not include the train rows.
+    """
+    ev = eval_labels.copy()
+    for col in ("apply_id", "apply_date", "xy_user_id", label_col):
+        if col not in ev.columns:
+            raise KeyError(f"eval labels missing {col}")
+    ev["apply_id"] = ev["apply_id"].astype(str)
+    ev["xy_user_id"] = ev["xy_user_id"].astype(str)
+    ev["eval_ts"] = pd.to_datetime(ev["apply_date"])
+    ev = ev.dropna(subset=["eval_ts", "xy_user_id"]).copy()
+    ev["month"] = ev["eval_ts"].dt.to_period("M").astype(str)
+    ev = ev.loc[ev["month"].isin(tuple(eval_months))].copy()
+    ev["label"] = pd.to_numeric(ev[label_col], errors="coerce")
+    ev = ev.loc[ev["label"].isin((0, 1))].copy()
+    ev["label"] = ev["label"].astype("int64")
+
+    k = kept.copy()
+    if "apply_id" not in k.columns or "xy_user_id" not in k.columns:
+        raise KeyError("kept needs apply_id and xy_user_id")
+    k["apply_id"] = k["apply_id"].astype(str)
+    k["xy_user_id"] = k["xy_user_id"].astype(str)
+    tr = pd.DataFrame({"user_id": train_user_ids.astype(str)})
+    joined = tr.merge(k[["apply_id", "xy_user_id"]], left_on="user_id", right_on="apply_id", how="left")
+    n_miss = int(joined["xy_user_id"].isna().sum())
+    if n_miss:
+        raise ValueError(f"{n_miss} train user_id missing from kept")
+    uids = set(joined["xy_user_id"].astype(str))
+    n_src = len(ev)
+    ev = ev.loc[~ev["xy_user_id"].astype(str).isin(uids)].copy()
+    _log(
+        f"drop train uid from {list(eval_months)}: {n_src:,} -> {len(ev):,} "
+        f"pos={int(ev['label'].sum()):,}"
+    )
+    out = ev.rename(columns={"apply_id": "user_id"})
+    return out[["user_id", "label", "eval_ts"]].reset_index(drop=True)
 
 
 def stratified_sample_train(df: pd.DataFrame, n: int, seed: int) -> pd.DataFrame:
@@ -482,9 +559,13 @@ def _run_embed_split(
     """Embed this rank's users; flush ``apply_id``+``z`` shards into ``pack_dir``."""
     from pragmatiq import api
     from pragmatiq.data.dataset import ShardDataset
+    from pragmatiq.data.profile_filter import ProfileFilteredDataset, ProfileKeyFilter, parse_key_list
+    from pragmatiq.data.tokenizer import PragmaTokenizer
     from pragmatiq.models.pragmatiq import PragmaModel
     from pragmatiq.training.probe import cutoffs_from_labels, iter_embed_users
 
+    # Optional profile allow-list (None / blank = feed the full profile, as before).
+    keep_keys = parse_key_list(getattr(args, "keep_profile_keys", None))
     sample_n = int(args.train_sample_n) if split == "train" else 0
     if split == "train" and sample_n > 0:
         sample_n = min(sample_n, len(df))
@@ -511,6 +592,7 @@ def _run_embed_split(
             "token_budget": args.token_budget, "train_sample_n": sample_n,
             "seed": args.seed, "files": files, "pack_dir": str(pack_dir),
             "shard_prefix": shard_prefix, "start_shard": start_shard,
+            "keep_profile_keys": keep_keys,
         }
         man = pack_dir / f"{manifest_prefix}r{rank:02d}_manifest.json"
         man.write_text(json.dumps(meta, indent=2) + "\n")
@@ -530,6 +612,16 @@ def _run_embed_split(
     model = PragmaModel.from_pretrained(args.run, device=device)
     _log(f"[embed] opening shards {args.shards}")
     ds = ShardDataset(args.shards)
+    if keep_keys:
+        # Filter profiles at read time; shard files are never touched. Only static
+        # attributes are dropped — lifelong milestones and every value stay as-is.
+        ds = ProfileFilteredDataset(
+            ds, ProfileKeyFilter.from_tokenizer(PragmaTokenizer.load(Path(args.run) / "tokenizer"), keep_keys)
+        )
+        _log(
+            f"[embed] profile filter on: static attributes limited to {keep_keys}; "
+            "lifelong milestones and all values unchanged"
+        )
     sub = df.set_index("user_id").loc[uids]
     eval_us = np.array([int(pd.Timestamp(t).value // 1000) for t in sub["eval_ts"]])
     cutoffs = cutoffs_from_labels(uids, eval_us)
@@ -598,9 +690,15 @@ def main(argv: Iterable[str] | None = None) -> None:
     ap.add_argument("--probe-model", dest="probe_model", default="gbdt")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--phases", default="split,probe")
+    ap.add_argument("--train-months", default=TRAIN_MONTH,
+                    help="comma-separated YYYY-MM used to fit the head. default: 2025-10")
+    ap.add_argument("--eval-months", default=",".join(EVAL_MONTHS),
+                    help="comma-separated YYYY-MM to score. default: 2025-11,2025-12")
+    ap.add_argument("--eval-labels", dest="eval_labels", type=Path, default=None,
+                    help="raw label parquet for eval-labels; keeps the existing train table")
     ap.add_argument("--embed-split", dest="embed_split", default="train",
                     choices=EMBED_SPLITS,
-                    help="label table to embed: train (Oct) or eval (Nov+Dec minus train uid)")
+                    help="label table to embed: train or eval (eval minus train-month uid)")
     ap.add_argument("--embed-rank", dest="embed_rank", type=int, default=0)
     ap.add_argument("--embed-world-size", dest="embed_world_size", type=int, default=1)
     ap.add_argument("--train-sample-n", dest="train_sample_n", type=int, default=TRAIN_SAMPLE_N,
@@ -615,6 +713,12 @@ def main(argv: Iterable[str] | None = None) -> None:
     unknown = [p for p in phases if p not in ALL_PHASES]
     if unknown:
         raise SystemExit(f"unknown phase(s) {unknown}; known: {list(ALL_PHASES)}")
+    train_months = parse_months(args.train_months)
+    eval_months = parse_months(args.eval_months)
+    overlap = set(train_months) & set(eval_months)
+    if overlap:
+        raise SystemExit(f"--train-months and --eval-months overlap: {sorted(overlap)}")
+    focus_months = train_months + tuple(m for m in eval_months if m not in train_months)
     if args.embed_world_size < 1:
         raise SystemExit(f"--embed-world-size must be >= 1, got {args.embed_world_size}")
     if not 0 <= args.embed_rank < args.embed_world_size:
@@ -628,6 +732,24 @@ def main(argv: Iterable[str] | None = None) -> None:
     _force_tqdm_in_nohup_logs()
     _log(f"[start] phases={phases} label_col={args.label_col} out={args.out}")
 
+    if "eval-labels" in phases and "split" in phases:
+        raise SystemExit("eval-labels refreshes eval only; do not combine it with split")
+    if "eval-labels" in phases:
+        if args.eval_labels is None:
+            raise SystemExit("eval-labels requires --eval-labels")
+        train_path = _label_parquet_path(args.out, "train")
+        if not train_path.exists():
+            raise SystemExit(f"missing {train_path}; run --phases split first")
+        train_ids = pq.read_table(train_path, columns=["user_id"]).column("user_id").to_pandas()
+        kept = pq.read_table(args.kept, columns=["apply_id", "xy_user_id"]).to_pandas()
+        raw = pq.read_table(args.eval_labels).to_pandas()
+        ev = select_eval_labels(raw, train_ids, kept, eval_months, label_col=args.label_col)
+        eval_path = _label_parquet_path(args.out, "eval")
+        write_label_table(ev, eval_path)
+        _log(f"[eval-labels] wrote {eval_path} n={len(ev):,} pos={int(ev['label'].sum()):,}")
+        if phases == ("eval-labels",):
+            return
+
     if "embed" in phases and "fill" not in phases:
         embed_labels = _label_parquet_path(args.out, args.embed_split)
         if not embed_labels.exists():
@@ -636,7 +758,9 @@ def main(argv: Iterable[str] | None = None) -> None:
         "probe" in phases and not _label_parquet_path(args.out, "train").exists()
     )
     if need_split:
-        df = load_oot_labeled(args.labels, args.kept, label_col=args.label_col)
+        df = load_oot_labeled(
+            args.labels, args.kept, label_col=args.label_col, focus_months=focus_months,
+        )
         rows = month_table(df)
         (args.out / "months.json").write_text(
             json.dumps({"n": int(len(df)), "label_col": args.label_col, "months": rows}, indent=2)
@@ -644,11 +768,11 @@ def main(argv: Iterable[str] | None = None) -> None:
         )
         _log(json.dumps({"n": int(len(df)), "months": rows}, indent=2))
 
-        train, test = apply_oot_split(df)
+        train, test = apply_oot_split(df, train_months, eval_months)
         split_payload: dict[str, Any] = {
             "label_col": args.label_col,
-            "train_months": [TRAIN_MONTH],
-            "eval_months": list(EVAL_MONTHS),
+            "train_months": list(train_months),
+            "eval_months": list(eval_months),
             "train_n": int(len(train)),
             "eval_n": int(len(test)),
             "train_share": (len(train) / len(df)) if len(df) else None,
@@ -662,8 +786,8 @@ def main(argv: Iterable[str] | None = None) -> None:
         write_label_table(train, _label_parquet_path(args.out, "train"))
         write_label_table(test, _label_parquet_path(args.out, "eval"))
         _log(
-            f"[split] train {TRAIN_MONTH} n={len(train):,} pos={int(train['label'].sum()):,}; "
-            f"eval {list(EVAL_MONTHS)} n={len(test):,} pos={int(test['label'].sum()):,}"
+            f"[split] train {list(train_months)} n={len(train):,} pos={int(train['label'].sum()):,}; "
+            f"eval {list(eval_months)} n={len(test):,} pos={int(test['label'].sum()):,}"
         )
     elif "probe" in phases:
         train = load_split_labels(_label_parquet_path(args.out, "train"))
@@ -694,7 +818,9 @@ def main(argv: Iterable[str] | None = None) -> None:
         _run_embed_split(args, embed_df, args.embed_split)
 
     if "fill" in phases:
-        labeled = load_oot_labeled(args.labels, args.kept, label_col=args.label_col)
+        labeled = load_oot_labeled(
+            args.labels, args.kept, label_col=args.label_col, focus_months=focus_months,
+        )
         emb_root = args.out / "emb"
         _log(f"[fill] scanning existing npz under {emb_root}")
         have = collect_embedded_ids(emb_root)
