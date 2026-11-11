@@ -117,14 +117,33 @@ def bucket_codes(uids: pd.Series, n_buckets: int) -> np.ndarray:
     return (h % np.uint64(n_buckets)).astype(np.int32)
 
 
-def pick_kept(profiles: pd.DataFrame, labeled_ids: set[str]) -> pd.DataFrame:
-    """Probe = all applies after cutoff; train = one apply per remaining person."""
+def pick_kept(
+    profiles: pd.DataFrame,
+    labeled_ids: set[str],
+    *,
+    apply_after: pd.Timestamp | None = None,
+    apply_before: pd.Timestamp | None = None,
+    labeled_only: bool = False,
+) -> pd.DataFrame:
+    """Probe = all applies after cutoff; train = one apply per remaining person.
+
+    ``apply_after`` / ``apply_before`` are exclusive bounds on the normalized
+    apply day, applied before the probe cutoff. Defaults leave the full
+    profile table in place. ``labeled_only`` drops applies with no label, so a
+    re-embedding of a labeled cohort does not pay for tokenizing unlabeled
+    users; it is applied last, after the split, so the person partitioning is
+    unchanged.
+    """
     pr = profiles.dropna(subset=["apply_id", "xy_user_id", "apply_date"]).copy()
     pr["apply_id"] = pr["apply_id"].astype(str)
     pr["xy_user_id"] = pr["xy_user_id"].astype(str)
     pr["apply_date"] = pd.to_datetime(pr["apply_date"], errors="coerce")
     pr = pr.dropna(subset=["apply_date"])
     pr["apply_day"] = pr["apply_date"].dt.normalize()
+    if apply_after is not None:
+        pr = pr.loc[pr["apply_day"] > pd.Timestamp(apply_after)].copy()
+    if apply_before is not None:
+        pr = pr.loc[pr["apply_day"] < pd.Timestamp(apply_before)].copy()
     pr["has_label"] = pr["apply_id"].isin(labeled_ids)
 
     probe = pr.loc[pr["apply_day"] > PROBE_AFTER].copy()
@@ -140,6 +159,8 @@ def pick_kept(profiles: pd.DataFrame, labeled_ids: set[str]) -> pd.DataFrame:
     )
     if set(probe["xy_user_id"]) & set(train["xy_user_id"]):
         raise RuntimeError("train/probe xy_user_id overlap")
+    if labeled_only:
+        kept = kept.loc[kept["has_label"]].reset_index(drop=True)
     return kept
 
 
@@ -186,6 +207,9 @@ def phase_keep(
     *,
     n_buckets: int,
     batch_size: int,
+    apply_after: pd.Timestamp | None = None,
+    apply_before: pd.Timestamp | None = None,
+    labeled_only: bool = False,
 ) -> dict[str, Any]:
     _log(f"[keep] labels {labels_path}")
     labeled = load_labeled_ids(labels_path)
@@ -202,7 +226,9 @@ def phase_keep(
         parts.append(pa.Table.from_batches([batch]).to_pandas())
     pr = pd.concat(parts, ignore_index=True)
     del parts
-    kept = pick_kept(pr, labeled)
+    kept = pick_kept(
+        pr, labeled, apply_after=apply_after, apply_before=apply_before, labeled_only=labeled_only,
+    )
     kept["bucket"] = bucket_codes(kept["xy_user_id"], n_buckets)
 
     out_root.mkdir(parents=True, exist_ok=True)
@@ -241,6 +267,9 @@ def phase_keep(
         "n_probe_labeled": int(kept.loc[kept["split"] == "probe", "has_label"].sum()),
         "n_train_labeled": int(kept.loc[kept["split"] == "train", "has_label"].sum()),
         "uid_overlap": 0,
+        "apply_after": None if apply_after is None else str(pd.Timestamp(apply_after).date()),
+        "apply_before": None if apply_before is None else str(pd.Timestamp(apply_before).date()),
+        "labeled_only": bool(labeled_only),
         "kept_path": str(kept_path),
     }
     (out_root / "applied_keep_manifest.json").write_text(json.dumps(stats, indent=2) + "\n")
@@ -534,7 +563,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--n-buckets", type=int, default=512)
     p.add_argument("--batch-size", type=int, default=262_144)
     p.add_argument("--row-group-size", type=int, default=65_536)
+    p.add_argument("--apply-after", default=None,
+                   help="exclusive lower bound YYYY-MM-DD on apply day, before the probe cutoff")
+    p.add_argument("--apply-before", default=None,
+                   help="exclusive upper bound YYYY-MM-DD on apply day")
+    p.add_argument("--labeled-only", dest="labeled_only", action="store_true",
+                   help="keep only applies with a label (split first, then drop unlabeled)")
     args = p.parse_args(argv)
+    apply_after = None if args.apply_after is None else pd.Timestamp(args.apply_after)
+    apply_before = None if args.apply_before is None else pd.Timestamp(args.apply_before)
 
     if args.events.name in UID_0811 or args.profiles.name in UID_0811:
         raise ValueError("refusing *_0811")
@@ -549,6 +586,8 @@ def main(argv: list[str] | None = None) -> int:
         stats["keep"] = phase_keep(
             args.profiles, args.labels, args.out_root,
             n_buckets=args.n_buckets, batch_size=args.batch_size,
+            apply_after=apply_after, apply_before=apply_before,
+            labeled_only=args.labeled_only,
         )
     if "profiles" in phases:
         stats["profiles"] = phase_profiles(
