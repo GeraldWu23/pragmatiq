@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import random
 import sys
@@ -563,6 +564,26 @@ class TestDeterminism:
         assert random.random() == a
 
 
+# ---------------------------------------------------------------- profile masking
+class TestProfileMaskTraining:
+    def test_loss_profile_logged_and_resumable(self, shards: Path) -> None:
+        tok = PragmaTokenizer.load(shards / "tok" / "tokenizer")
+        run = Run.create("profmask", {}, 0, tok.content_hash, shards / "runs",
+                         tokenizer_src=shards / "tok" / "tokenizer")
+        cfg = TrainConfig(max_steps=5, token_budget=4096, warmup_steps=1, seed=0, log_every=1,
+                          checkpoint_every_min=1000.0, p_key=1.0, p_unk=0.0)
+        seed_everything(cfg.seed)
+        model = PragmaModel(ModelConfig.preset("nano", tok.vocab_size))
+        trainer = PreTrainer(model, run, cfg, tok.content_hash, logger=MetricLogger(run.dir))
+        ds = ShardDataset(shards / "tok")
+        loader = ShardDataLoader(ds, DynamicBatchSampler(ds.index, token_budget=4096, seed=0))
+        trainer.fit(loader)
+        rows = [json.loads(x) for x in run.metrics_path.read_text().strip().splitlines()]
+        assert all(np.isfinite(r["loss_profile"]) for r in rows)
+        trainer.load_checkpoint(run.checkpoints / "last.pt", loader)
+        ds.close()
+
+
 # ---------------------------------------------------------------- gradient accumulation
 class _FixedMasker:
     """Deterministic masker (ignores the RNG) so gradient-accumulation equivalence is
@@ -580,7 +601,13 @@ class _FixedMasker:
         ivi[sel] = MASK
         mtype = torch.full((T,), -1, dtype=torch.int8)
         mtype[sel] = T_TOKEN
-        return MaskedBatch(input_value_ids=ivi, labels=labels, mask_type=mtype, selected_idx=sel)
+        P = batch.prof_value_ids.numel()
+        return MaskedBatch(
+            input_value_ids=ivi, labels=labels, mask_type=mtype, selected_idx=sel,
+            input_prof_value_ids=batch.prof_value_ids.clone(),
+            prof_labels=torch.full((P,), -100, dtype=torch.int64),
+            prof_selected_idx=torch.zeros(0, dtype=torch.long),
+        )
 
 
 class TestGradAccum:
@@ -639,10 +666,14 @@ class TestGradAccum:
                 if self.calls == 1:
                     return self.base(b, generator)
                 t = b.key_ids.numel()
+                P = b.prof_value_ids.numel()
                 return MaskedBatch(input_value_ids=b.value_ids.clone(),
                                    labels=torch.full((t,), -100, dtype=torch.int64),
                                    mask_type=torch.full((t,), -1, dtype=torch.int8),
-                                   selected_idx=torch.zeros(0, dtype=torch.long))
+                                   selected_idx=torch.zeros(0, dtype=torch.long),
+                                   input_prof_value_ids=b.prof_value_ids.clone(),
+                                   prof_labels=torch.full((P,), -100, dtype=torch.int64),
+                                   prof_selected_idx=torch.zeros(0, dtype=torch.long))
 
         def step(name: str, masker, window):
             run = Run.create(name, {}, 0, tok.content_hash, shards / "runs",

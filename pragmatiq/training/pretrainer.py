@@ -259,7 +259,9 @@ class PreTrainer:
             p_token=config.p_token, p_event=config.p_event, p_key=config.p_key, p_unk=config.p_unk
         )
         text_dim = model.config.text_encoder_dim if model.config.text_encoder else 0
-        self.head = MLMHead(model.config.dim, text_dim=text_dim)
+        # Profile values are masked by the default strategy, so the head always
+        # has the profile read-out. Old checkpoints without it cannot resume.
+        self.head = MLMHead(model.config.dim, text_dim=text_dim, profile=True)
         self.optimizers, self.opt_names = build_optimizers(
             torch.nn.ModuleList([model, self.head]),
             lr_muon=config.lr_muon, lr_adamw=config.lr_adamw, weight_decay=config.weight_decay,
@@ -338,8 +340,12 @@ class PreTrainer:
         batch = batch.to(self.fabric.device)
         masked = self.masker(batch, self.gen)
         agg["_last_batch"], agg["_last_masked"] = batch, masked  # for the NaN debug dump
+        prof_in = masked.input_prof_value_ids
+        if prof_in.numel() != batch.prof_value_ids.numel():
+            prof_in = batch.prof_value_ids
         masked_batch = dataclasses.replace(
-            batch, value_ids=masked.input_value_ids, feed_text=masked.feed_text
+            batch, value_ids=masked.input_value_ids, feed_text=masked.feed_text,
+            prof_value_ids=prof_in,
         )
         # An OOM here is rank-local, so recovering from it must not be: the offending
         # rank would retry the forward (issuing another DDP buffer broadcast) while the
@@ -354,10 +360,12 @@ class PreTrainer:
             local_oom = True
         sel = masked.selected_idx
         text_idx = masked.text_loss_idx
+        prof_idx = masked.prof_selected_idx
+        n_prof = int(prof_idx.numel())
         # Unanimous: if any rank has nothing to learn from (or ran out of memory),
         # every rank sits this micro-batch out, so no rank is left alone in the
         # gradient all-reduce.
-        if self._agree(local_oom or (sel.numel() == 0 and text_idx.numel() == 0)):
+        if self._agree(local_oom or (sel.numel() == 0 and text_idx.numel() == 0 and n_prof == 0)):
             if local_oom:
                 del masked_batch, out
                 torch.cuda.empty_cache()
@@ -365,8 +373,11 @@ class PreTrainer:
                             "dropped it and training continues. Lower token_budget if "
                             "this repeats.", batch.n_tokens, self.step)
             return None
-        logits = self.head(out, self.model.embedding_weight, sel)
+        logits = self.head(out, self.model.embedding_weight, sel, prof_idx)
         targets = masked.labels[sel]
+        if n_prof:
+            targets = torch.cat([targets, masked.prof_labels[prof_idx]])
+        # One mean over every masked position, event and profile alike.
         ce = mlm_loss(logits, targets)
         loss = ce
         # Nemotron variant: reconstruct masked text tokens' frozen embeddings with MSE.
@@ -383,6 +394,16 @@ class PreTrainer:
         with torch.no_grad():
             agg["loss_sum"] += loss.item()
             agg["contributing"] += 1
+            # Profile rows follow the event rows; keep the event metrics event-only.
+            n_event = sel.numel()
+            if n_prof:
+                p_logits, p_targets = logits[n_event:], targets[n_event:]
+                agg["prof_loss_sum"] = agg.get("prof_loss_sum", 0.0) + \
+                    mlm_loss(p_logits, p_targets).item() * n_prof
+                agg["prof_correct"] = agg.get("prof_correct", 0.0) + \
+                    float((p_logits.argmax(-1) == p_targets).sum().item())
+                agg["prof_n"] = agg.get("prof_n", 0) + n_prof
+            logits, targets = logits[:n_event], targets[:n_event]
             if targets.numel():
                 agg["acc_correct"] += float((logits.argmax(-1) == targets).sum().item())
                 agg["acc_total"] += int(targets.numel())
@@ -457,6 +478,9 @@ class PreTrainer:
             for name in TYPE_NAMES.values():
                 if agg.get(f"loss_{name}_n"):
                     metrics[f"loss_{name}"] = agg[f"loss_{name}_sum"] / agg[f"loss_{name}_n"]
+        if agg.get("prof_n"):
+            metrics["loss_profile"] = agg["prof_loss_sum"] / agg["prof_n"]
+            metrics["profile_acc"] = agg["prof_correct"] / agg["prof_n"]
         if agg["text_mse_n"]:
             metrics["loss_text_mse"] = agg["text_mse_sum"] / agg["text_mse_n"]
         return metrics

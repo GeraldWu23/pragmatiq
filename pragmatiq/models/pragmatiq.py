@@ -150,6 +150,10 @@ class PragmaOutput:
     # (the MSE reconstruction targets); None on the BPE path.
     text_vecs: torch.Tensor | None = None  # [n_text, text_encoder_dim]
     text_token_idx: torch.Tensor | None = None  # [n_text] -> index into [T]
+    # Profile field-level states, aligned with batch.prof_key_ids (no [USR] rows);
+    # consumed by the MLM head when profile values are masked.
+    profile_token_repr: torch.Tensor | None = None  # [P, d]
+    user_of_prof_token: torch.Tensor | None = None  # [P]
 
 
 class PragmaModel(nn.Module):
@@ -237,7 +241,8 @@ class PragmaModel(nn.Module):
         z_e = evt_vec + self.calendar(batch.event_hour, batch.event_dow, batch.event_dom)
         return z_tok, z_e, text_vecs, text_token_idx
 
-    def _encode_profile(self, batch: PackedBatch) -> torch.Tensor:
+    def _encode_profile(self, batch: PackedBatch) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the per-user summary ``z_a`` and the per-token profile states."""
         x_prof = self.embed(batch.prof_key_ids, batch.prof_value_ids, batch.prof_positions)  # [P, d]
         item_lengths = (batch.cu_seqlens_profile_item[1:] - batch.cu_seqlens_profile_item[:-1]).long()
         items_per_user = (batch.cu_seqlens_profile[1:] - batch.cu_seqlens_profile[:-1]).long()
@@ -246,12 +251,12 @@ class PragmaModel(nn.Module):
         tok_time = batch.prof_time_log[batch.item_of_prof_token] if x_prof.shape[0] else x_prof.new_zeros(0)
         usr_marker = self.embed.embed(torch.full((tokens_per_user.numel(),), USR, device=x_prof.device))
         usr_pos = x_prof.new_zeros(tokens_per_user.numel())  # [USR] anchored at log-sec 0
-        x, cu, prefix_idx, _, rope_pos = assemble_segments(
+        x, cu, prefix_idx, token_dst, rope_pos = assemble_segments(
             tokens_per_user, usr_marker, x_prof, tok_time, usr_pos
         )
         max_len = int((cu[1:] - cu[:-1]).max()) if cu.numel() > 1 else 1
         h = self.profile_encoder(x, cu, max_len, rope_pos)
-        return h[prefix_idx]  # z_a  [n_users, d]
+        return h[prefix_idx], h[token_dst]  # z_a [n_users, d], fields [P, d]
 
     def _encode_history(
         self, batch: PackedBatch, z_a: torch.Tensor, z_e: torch.Tensor
@@ -269,12 +274,14 @@ class PragmaModel(nn.Module):
     def forward(self, batch: PackedBatch) -> PragmaOutput:
         """Encode a packed batch into token/event/user representations."""
         z_tok, z_e, text_vecs, text_token_idx = self._encode_events(batch)
-        z_a = self._encode_profile(batch)
+        z_a, z_prof = self._encode_profile(batch)
         z_h_usr, z_h_event = self._encode_history(batch, z_a, z_e)
         return PragmaOutput(
             token_repr=z_tok, event_repr=z_e, history_event_repr=z_h_event,
             user_repr=z_h_usr, event_of_token=batch.event_of_token, user_of_event=batch.user_of_event,
             text_vecs=text_vecs, text_token_idx=text_token_idx,
+            profile_token_repr=z_prof,
+            user_of_prof_token=batch.user_of_prof_item[batch.item_of_prof_token],
         )
 
     def embed_users(self, batch: PackedBatch) -> torch.Tensor:

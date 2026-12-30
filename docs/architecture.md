@@ -90,8 +90,10 @@ The `_finalize` step classifies each observed key into one of three kinds:
   magnitudes clip into the end buckets, so inference never fails on an unseen
   amount. The high-cardinality gate keeps low-cardinality numeric *codes* (MCC
   `"5411"`, version `"10.23"`) out of the binner — they stay categorical — while a
-  genuinely continuous quantity (amount, price, balance) is binned. `force_numeric`
-  / `force_categorical` override the heuristic per key.
+  genuinely continuous quantity (amount, price, balance) is binned. `force_text`
+  / `force_categorical` / `force_numeric` override the heuristic per key, in that
+  order. `text_max_chars` runs after BPE and keeps whole pieces until the decoded text reaches that many characters.
+  `order_event_fields_by_length` emits an event's fields shortest string first.
 - **Categorical** (low-cardinality string, distinct count ≤ `categorical_threshold`,
   default 1000) → **one categorical token per value**, assigned in
   frequency-descending order.
@@ -339,6 +341,9 @@ so the trainer can log per-mode loss). Of the selected positions, **10% become
 `[UNK]` and are excluded from the loss** (label `-100`); the other 90% become
 `[MASK]` with the original `value_id` as the CE target. The **key token is kept**
 — we know the key and predict its value. Non-selected positions are also `-100`.
+
+Profile values use the same token and key rates. There is no profile event, so
+`p_event` is not applied there. Profile key ids stay.
 
 ### Text reconstruction (Nemotron variant)
 

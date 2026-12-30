@@ -12,6 +12,27 @@ from pragmatiq import api
 from pragmatiq.data.schema import UserRecord
 
 
+def test_pretrain_byo_large_v3_yaml_is_a_new_run() -> None:
+    from pathlib import Path
+
+    from pragmatiq.training.pretrainer import TrainConfig
+
+    path = Path(__file__).resolve().parents[1] / "configs" / "pretrain_byo_large_v3.yaml"
+    raw = api._load_yaml(path)
+    known = set(TrainConfig.__dataclass_fields__)
+    assert set(raw) <= known
+    cfg = TrainConfig(**raw)
+    assert cfg.max_steps == 130_986
+    assert cfg.token_budget == 12_800
+    assert cfg.max_batch_tokens == 12_800
+    assert cfg.checkpoint_at_steps == ()
+    assert cfg.checkpoint_every_min == 15.0
+    assert cfg.warmup_steps == 7_000
+    assert cfg.devices == 8
+    assert cfg.wandb is True
+    assert cfg.wandb_project == "pragmatiq-byo"
+
+
 def test_load_yaml_rejects_non_mapping(tmp_path) -> None:
     p = tmp_path / "bad.yaml"
     p.write_text("- a\n- b\n")  # a top-level sequence, not a mapping

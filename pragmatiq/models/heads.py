@@ -34,12 +34,17 @@ class MLMHead(nn.Module):
     In the PRAGMA+Nemotron variant (``text_dim > 0``) a parallel ``Linear(3d →
     text_dim)`` reconstructs masked text tokens' frozen embeddings (trained with MSE),
     sharing the same 3d context but a separate read-out from the tied vocab logits.
+
+    With ``profile=True`` a ``Linear(2d → d)`` also predicts masked profile values
+    from ``[profile field state, z_h(USR)]`` (a profile field has no event), read out
+    through the same tied embeddings.
     """
 
-    def __init__(self, dim: int, text_dim: int = 0) -> None:
+    def __init__(self, dim: int, text_dim: int = 0, profile: bool = False) -> None:
         super().__init__()
         self.proj = nn.Linear(3 * dim, dim)
         self.text_out = nn.Linear(3 * dim, text_dim) if text_dim else None
+        self.prof_proj = nn.Linear(2 * dim, dim) if profile else None
 
     @staticmethod
     def _context(out: PragmaOutput, token_idx: torch.Tensor | None) -> torch.Tensor:
@@ -55,9 +60,21 @@ class MLMHead(nn.Module):
         out: PragmaOutput,
         embedding_weight: torch.Tensor,
         token_idx: torch.Tensor | None = None,
+        prof_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Logits ``[M, vocab]`` for the selected (default: all) tokens."""
+        """Logits ``[M, vocab]`` for the selected (default: all) tokens.
+
+        ``prof_idx`` appends one row per selected profile token after the event rows.
+        It goes through this single forward, even when empty, so that under DDP the
+        profile projection gets a (possibly zero) gradient on every step.
+        """
         h = self.proj(self._context(out, token_idx))
+        if prof_idx is not None:
+            if self.prof_proj is None:
+                raise RuntimeError("MLMHead has no profile head; build it with profile=True")
+            usr = out.user_repr[out.user_of_prof_token[prof_idx]]
+            ctx = torch.cat([out.profile_token_repr[prof_idx], usr], dim=-1)
+            h = torch.cat([h, self.prof_proj(ctx)], dim=0)
         return h @ embedding_weight.t()  # tied logits
 
     def reconstruct_text(self, out: PragmaOutput, token_idx: torch.Tensor) -> torch.Tensor:

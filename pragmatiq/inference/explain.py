@@ -44,7 +44,7 @@ class EventAttributor:
 
     def _forward_from_events(self, batch: PackedBatch, z_e: torch.Tensor) -> tuple:
         """Run history encoding from a (possibly perturbed) ``z_e``."""
-        z_a = self.model._encode_profile(batch)
+        z_a, _ = self.model._encode_profile(batch)
         z_h_usr, z_h_event = self.model._encode_history(batch, z_a, z_e)
         return z_h_usr, z_h_event
 
